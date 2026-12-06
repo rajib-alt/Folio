@@ -1,0 +1,587 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>Folio — Minimalist Anki Flashcards</title>
+    <meta
+      name="description"
+      content="Minimalist, mobile-first Anki flashcard web application for GitHub Pages with FSRS-4.5 scheduling, offline IndexedDB caching, and GitHub repository sync."
+    />
+    <meta property="og:title" content="Folio — Minimalist Anki Flashcards" />
+    <meta
+      property="og:description"
+      content="Minimalist, mobile-first Anki flashcard web application for GitHub Pages with FSRS-4.5 scheduling, offline IndexedDB caching, and GitHub repository sync."
+    />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="theme-color" content="#141210" />
+
+    <!-- Prevent theme flash before stylesheet paints -->
+    <script>
+      (function () {
+        try {
+          var saved = localStorage.getItem('folio_theme');
+          var theme = saved === 'light' ? 'light' : 'dark';
+          document.documentElement.setAttribute('data-theme', theme);
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', theme === 'light' ? '#F7F4EE' : '#141210');
+        } catch (_) {}
+      })();
+    </script>
+
+    <!-- Editorial & Reading Typography (2+1 font rule: Source Serif 4 + Plus Jakarta Sans + IBM Plex Mono) -->
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Source+Serif+4:ital,opsz,wght@0,8..60,400;0,8..60,600;1,8..60,400&display=swap"
+      rel="stylesheet"
+    />
+
+    <link rel="stylesheet" href="./styles.css" />
+
+    <!-- Client-side CDN dependencies for zero-build GitHub Pages deployment -->
+    <script defer src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
+    <script defer src="https://cdn.jsdelivr.net/npm/sql.js@1.17.0/dist/sql-wasm.js"></script>
+    <script defer src="https://cdn.jsdelivr.net/npm/dompurify@3.2.4/dist/purify.min.js"></script>
+  </head>
+  <body>
+    <div id="app" class="app-shell">
+      <!-- Top Bar -->
+      <header class="topbar" role="banner">
+        <div class="topbar-inner">
+          <button
+            id="btn-brand-home"
+            class="brand-wordmark"
+            type="button"
+            aria-label="Folio Home"
+          >
+            Folio
+          </button>
+
+          <div class="topbar-actions">
+            <button
+              id="btn-sync-header"
+              class="action-ghost sync-trigger"
+              type="button"
+              aria-label="Sync with GitHub"
+            >
+              <svg class="icon icon-sync" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+                <path d="M3 3v5h5" />
+                <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
+                <path d="M16 16h5v5" />
+              </svg>
+              <span id="sync-status-label" class="sync-label">Offline</span>
+            </button>
+
+            <button
+              id="btn-theme-toggle"
+              class="icon-btn"
+              type="button"
+              aria-label="Toggle light or dark theme"
+              title="Toggle theme"
+            >
+              <svg id="icon-theme-sun" class="icon hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="4" />
+                <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+              </svg>
+              <svg id="icon-theme-moon" class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+              </svg>
+            </button>
+
+            <button
+              id="btn-open-settings"
+              class="icon-btn"
+              type="button"
+              aria-label="Settings and GitHub sync"
+              title="Settings"
+            >
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="3" />
+                <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" />
+              </svg>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <!-- HOME VIEW -->
+      <main id="view-home" class="view view-home" aria-label="Deck Library">
+        <div class="home-layout">
+          <!-- Primary Column: Decks & Upload -->
+          <section class="home-primary" aria-labelledby="decks-heading">
+            <div class="section-header">
+              <div>
+                <h1 id="decks-heading" class="page-title">Decks</h1>
+                <p id="decks-summary-meta" class="meta-line">Loading your study queue...</p>
+              </div>
+
+              <div class="section-actions">
+                <input
+                  id="apkg-file-input"
+                  class="sr-only"
+                  type="file"
+                  accept=".apkg,application/zip"
+                  multiple
+                />
+                <button id="btn-upload-apkg" class="btn-primary" type="button">
+                  <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                    <polyline points="17 8 12 3 7 8" />
+                    <line x1="12" y1="3" x2="12" y2="15" />
+                  </svg>
+                  <span>Upload .apkg</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- Import Progress Banner (shown only during active import) -->
+            <div id="import-progress-bar" class="import-banner hidden" role="status" aria-live="polite">
+              <div class="import-banner-row">
+                <span id="import-progress-text" class="import-banner-text">Reading archive...</span>
+                <span id="import-progress-pct" class="mono-num">0%</span>
+              </div>
+              <div class="progress-track">
+                <div id="import-progress-fill" class="progress-fill" style="width: 0%"></div>
+              </div>
+            </div>
+
+            <!-- Deck List -->
+            <div id="deck-list" class="deck-list" role="list"></div>
+
+            <!-- Empty State (shown if all decks are removed) -->
+            <div id="deck-empty-state" class="empty-state hidden">
+              <h2 class="empty-title">No decks loaded yet</h2>
+              <p class="empty-body">
+                Drop an Anki <code>.apkg</code> archive below, or connect a GitHub repository to auto-load decks from <code>/decks</code>.
+              </p>
+              <div class="empty-actions">
+                <button id="btn-empty-upload" class="btn-primary" type="button">Choose .apkg File</button>
+                <button id="btn-empty-starter" class="btn-secondary" type="button">Load Starter Deck</button>
+              </div>
+            </div>
+
+            <!-- Subtle Drag & Drop Zone -->
+            <div
+              id="dropzone"
+              class="dropzone"
+              role="button"
+              tabindex="0"
+              aria-label="Drop an Anki .apkg file here or click to browse"
+            >
+              <svg class="icon-sm dropzone-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z" />
+                <polyline points="14 2 14 8 20 8" />
+                <path d="M12 18v-6" />
+                <path d="m9 15 3-3 3 3" />
+              </svg>
+              <span id="dropzone-label" class="dropzone-text">
+                Drop <code>.apkg</code> deck files here to import locally
+              </span>
+            </div>
+          </section>
+
+          <!-- Secondary Column: Daily Rhythm, Sync & Shortcuts -->
+          <aside class="home-aside" aria-label="Study Overview and Sync">
+            <section class="aside-block">
+              <h2 class="aside-heading">Daily Rhythm</h2>
+              <div class="rhythm-grid">
+                <div class="rhythm-metric">
+                  <span id="stat-studied-today" class="metric-value mono-num">0</span>
+                  <span class="metric-label">Studied today</span>
+                </div>
+                <div class="rhythm-metric">
+                  <span id="stat-streak-days" class="metric-value mono-num">0</span>
+                  <span class="metric-label">Day streak</span>
+                </div>
+              </div>
+              <p id="stat-daily-quota" class="meta-line rhythm-note">
+                New card limit: 50/day · Reviews: unlimited
+              </p>
+            </section>
+
+            <section class="aside-block">
+              <div class="aside-header-row">
+                <h2 class="aside-heading">GitHub Sync</h2>
+                <span id="aside-sync-state" class="aside-sync-state">Not connected</span>
+              </div>
+              <p id="aside-repo-info" class="aside-copy">
+                Connect a GitHub repository to auto-load <code>/decks/*.apkg</code>, commit uploads, and sync <code>progress.json</code> across devices.
+              </p>
+              <div class="aside-actions">
+                <button id="btn-aside-connect" class="btn-secondary" type="button">Connect GitHub</button>
+                <button id="btn-aside-sync" class="btn-secondary hidden" type="button">Sync Now</button>
+              </div>
+            </section>
+
+            <section class="aside-block shortcuts-block">
+              <h2 class="aside-heading">Keyboard Shortcuts</h2>
+              <dl class="shortcut-list">
+                <div class="shortcut-row">
+                  <dt>Flip card</dt>
+                  <dd><kbd>Space</kbd> / <kbd>Enter</kbd></dd>
+                </div>
+                <div class="shortcut-row">
+                  <dt>Rate card</dt>
+                  <dd><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> <kbd>4</kbd></dd>
+                </div>
+                <div class="shortcut-row">
+                  <dt>Replay audio</dt>
+                  <dd><kbd>R</kbd></dd>
+                </div>
+                <div class="shortcut-row">
+                  <dt>Undo rating</dt>
+                  <dd><kbd>Z</kbd></dd>
+                </div>
+              </dl>
+            </section>
+          </aside>
+        </div>
+      </main>
+
+      <!-- STUDY VIEW -->
+      <main id="view-study" class="view view-study hidden" aria-label="Study Session">
+        <div class="study-progress-track" aria-hidden="true">
+          <div id="study-progress-fill" class="study-progress-fill" style="width: 0%"></div>
+        </div>
+
+        <div class="study-bar">
+          <button id="btn-study-back" class="action-ghost" type="button">
+            <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="m15 18-6-6 6-6" />
+            </svg>
+            <span>Decks</span>
+          </button>
+
+          <div class="study-meta-center">
+            <span id="study-deck-name" class="study-deck-name">Deck</span>
+            <div class="study-counts" aria-label="Remaining cards in session">
+              <span class="count-new"><strong id="count-new" class="mono-num">0</strong> New</span>
+              <span class="meta-sep" aria-hidden="true">·</span>
+              <span class="count-learning"><strong id="count-learning" class="mono-num">0</strong> Learning</span>
+              <span class="meta-sep" aria-hidden="true">·</span>
+              <span class="count-review"><strong id="count-review" class="mono-num">0</strong> Review</span>
+            </div>
+          </div>
+
+          <button
+            id="btn-study-undo"
+            class="action-ghost"
+            type="button"
+            disabled
+            aria-label="Undo last rating"
+            title="Undo last rating (Z)"
+          >
+            <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3 7v6h6" />
+              <path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13" />
+            </svg>
+            <span>Undo</span>
+          </button>
+        </div>
+
+        <!-- Centered Reading Sheet -->
+        <div id="study-stage" class="study-stage">
+          <!-- Active Flashcard -->
+          <article
+            id="flashcard"
+            class="flashcard"
+            aria-live="polite"
+          >
+            <div id="swipe-indicator-left" class="swipe-indicator swipe-left" aria-hidden="true">Again</div>
+            <div id="swipe-indicator-right" class="swipe-indicator swipe-right" aria-hidden="true">Good</div>
+
+            <div class="card-scroll-area">
+              <div id="card-scoped-style-host"></div>
+              <div id="card-front" class="card-face card-front anki-card-content"></div>
+              <div id="card-audio-front" class="card-audio-row hidden"></div>
+
+              <hr id="card-divider" class="card-divider hidden" />
+
+              <div id="card-back" class="card-face card-back anki-card-content hidden"></div>
+              <div id="card-audio-back" class="card-audio-row hidden"></div>
+            </div>
+
+            <p id="card-tap-hint" class="card-tap-hint">Tap card or press Space to reveal</p>
+          </article>
+
+          <!-- Session Complete View -->
+          <section id="study-complete" class="study-complete hidden" aria-live="polite">
+            <h2 class="complete-title">Session complete</h2>
+            <p id="complete-summary" class="complete-body">
+              You finished all due cards in this deck for today.
+            </p>
+            <div class="complete-metrics">
+              <div class="complete-stat">
+                <span id="complete-reviewed-count" class="metric-value mono-num">0</span>
+                <span class="metric-label">Reviewed this session</span>
+              </div>
+              <div class="complete-stat">
+                <span id="complete-streak-count" class="metric-value mono-num">0</span>
+                <span class="metric-label">Day streak</span>
+              </div>
+            </div>
+            <div class="complete-actions">
+              <button id="btn-complete-home" class="btn-primary" type="button">Back to Decks</button>
+              <button id="btn-study-extra-new" class="btn-secondary hidden" type="button">
+                Study 10 More New
+              </button>
+            </div>
+          </section>
+        </div>
+
+        <!-- Thumb-Friendly Bottom Action Bar -->
+        <footer id="study-footer" class="study-footer">
+          <div class="study-footer-inner">
+            <button id="btn-show-answer" class="btn-show-answer" type="button">
+              <span>Show Answer</span>
+              <kbd class="key-hint">Space</kbd>
+            </button>
+
+            <div id="rating-bar" class="rating-bar hidden" role="group" aria-label="Rate recall">
+              <button class="rating-btn rating-again" type="button" data-rating="1">
+                <span id="interval-1" class="rating-interval mono-num">1m</span>
+                <span class="rating-label">Again</span>
+                <kbd class="rating-key">1</kbd>
+              </button>
+              <button class="rating-btn rating-hard" type="button" data-rating="2">
+                <span id="interval-2" class="rating-interval mono-num">6m</span>
+                <span class="rating-label">Hard</span>
+                <kbd class="rating-key">2</kbd>
+              </button>
+              <button class="rating-btn rating-good" type="button" data-rating="3">
+                <span id="interval-3" class="rating-interval mono-num">10m</span>
+                <span class="rating-label">Good</span>
+                <kbd class="rating-key">3</kbd>
+              </button>
+              <button class="rating-btn rating-easy" type="button" data-rating="4">
+                <span id="interval-4" class="rating-interval mono-num">4d</span>
+                <span class="rating-label">Easy</span>
+                <kbd class="rating-key">4</kbd>
+              </button>
+            </div>
+          </div>
+        </footer>
+      </main>
+    </div>
+
+    <!-- SETTINGS & GITHUB CONNECT MODAL / BOTTOM SHEET -->
+    <div id="modal-settings" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+      <div class="modal-sheet">
+        <div class="sheet-handle" aria-hidden="true"></div>
+        <div class="modal-header">
+          <h2 id="settings-title" class="modal-title">Settings &amp; GitHub Sync</h2>
+          <button id="btn-close-settings" class="icon-btn" type="button" aria-label="Close settings">
+            <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M18 6 6 18M6 6l12 12" />
+            </svg>
+          </button>
+        </div>
+
+        <div class="modal-body">
+          <!-- GitHub Configuration -->
+          <form id="form-github" class="settings-section" novalidate>
+            <div class="settings-section-head">
+              <h3 class="settings-heading">GitHub Repository</h3>
+              <span id="github-form-status" class="meta-line">Stored locally in browser</span>
+            </div>
+
+            <div class="form-grid-2">
+              <label class="field">
+                <span class="field-label">Username / Owner</span>
+                <input id="input-gh-owner" class="field-input" type="text" placeholder="octocat" autocomplete="username" />
+              </label>
+              <label class="field">
+                <span class="field-label">Repository Name</span>
+                <input id="input-gh-repo" class="field-input" type="text" placeholder="anki-decks" autocomplete="off" />
+              </label>
+            </div>
+
+            <div class="form-grid-2">
+              <label class="field">
+                <span class="field-label">Branch</span>
+                <input id="input-gh-branch" class="field-input" type="text" placeholder="main" value="main" autocomplete="off" />
+              </label>
+              <label class="field">
+                <span class="field-label">Fine-Grained PAT</span>
+                <div class="password-wrap">
+                  <input
+                    id="input-gh-token"
+                    class="field-input"
+                    type="password"
+                    placeholder="github_pat_..."
+                    autocomplete="new-password"
+                  />
+                  <button id="btn-toggle-token" class="password-toggle" type="button" aria-label="Show or hide token">
+                    Show
+                  </button>
+                </div>
+              </label>
+            </div>
+
+            <p class="field-help">
+              Create a Fine-Grained Personal Access Token with <strong>Contents: Read and write</strong> permission on this repository. Your token never leaves your browser except to call <code>api.github.com</code>.
+            </p>
+
+            <div id="github-test-feedback" class="inline-feedback hidden" role="status"></div>
+
+            <div class="form-actions">
+              <button id="btn-gh-save" class="btn-primary" type="submit">Save &amp; Connect</button>
+              <button id="btn-gh-sync-now" class="btn-secondary" type="button">Sync Now</button>
+              <button id="btn-gh-disconnect" class="btn-danger-ghost hidden" type="button">Disconnect</button>
+            </div>
+          </form>
+
+          <hr class="modal-divider" />
+
+          <!-- Study Preferences -->
+          <section class="settings-section">
+            <h3 class="settings-heading">Study Preferences</h3>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <label for="input-global-new-limit" class="setting-label">Daily new cards limit</label>
+                <p class="setting-desc">Default per deck each day. Due reviews are always unlimited.</p>
+              </div>
+              <input
+                id="input-global-new-limit"
+                class="field-input input-compact mono-num"
+                type="number"
+                min="0"
+                max="999"
+                step="5"
+                value="50"
+              />
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <span class="setting-label">Swipe gestures</span>
+                <p class="setting-desc">Swipe left for Again or right for Good after revealing the answer.</p>
+              </div>
+              <button
+                id="toggle-swipe"
+                class="switch-btn"
+                type="button"
+                role="switch"
+                aria-checked="true"
+                aria-label="Toggle swipe gestures"
+              >
+                <span class="switch-thumb"></span>
+              </button>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <span class="setting-label">Auto-play card audio</span>
+                <p class="setting-desc">Automatically play embedded Anki audio when a side appears.</p>
+              </div>
+              <button
+                id="toggle-autoplay"
+                class="switch-btn"
+                type="button"
+                role="switch"
+                aria-checked="true"
+                aria-label="Toggle auto-play audio"
+              >
+                <span class="switch-thumb"></span>
+              </button>
+            </div>
+          </section>
+
+          <hr class="modal-divider" />
+
+          <!-- Appearance -->
+          <section class="settings-section">
+            <div class="setting-row">
+              <div class="setting-info">
+                <span class="setting-label">Appearance</span>
+                <p class="setting-desc">Warm Obsidian dark default or Archival Paper light mode.</p>
+              </div>
+              <div class="segmented" role="group" aria-label="Color theme">
+                <button id="btn-theme-dark" class="segmented-btn active" type="button">Obsidian</button>
+                <button id="btn-theme-light" class="segmented-btn" type="button">Paper</button>
+              </div>
+            </div>
+          </section>
+
+          <hr class="modal-divider" />
+
+          <!-- Data Management -->
+          <section class="settings-section">
+            <h3 class="settings-heading">Local Data</h3>
+            <div class="form-actions">
+              <button id="btn-export-progress" class="btn-secondary" type="button">Export progress.json</button>
+              <button id="btn-restore-starter" class="btn-secondary" type="button">Restore Starter Deck</button>
+            </div>
+          </section>
+        </div>
+      </div>
+    </div>
+
+    <!-- PER-DECK OPTIONS MODAL -->
+    <div id="modal-deck" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="deck-modal-title">
+      <div class="modal-sheet modal-sheet-sm">
+        <div class="sheet-handle" aria-hidden="true"></div>
+        <div class="modal-header">
+          <h2 id="deck-modal-title" class="modal-title">Deck Options</h2>
+          <button id="btn-close-deck-modal" class="icon-btn" type="button" aria-label="Close deck options">
+            <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M18 6 6 18M6 6l12 12" />
+            </svg>
+          </button>
+        </div>
+
+        <div class="modal-body">
+          <p id="deck-modal-meta" class="meta-line"></p>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <label for="input-deck-new-limit" class="setting-label">Deck daily new limit</label>
+              <p class="setting-desc">Leave blank to use your global limit (<span id="deck-global-limit-ref">50</span>/day).</p>
+            </div>
+            <input
+              id="input-deck-new-limit"
+              class="field-input input-compact mono-num"
+              type="number"
+              min="0"
+              max="999"
+              placeholder="Auto"
+            />
+          </div>
+
+          <div class="form-actions">
+            <button id="btn-save-deck-options" class="btn-primary" type="button">Save Limit</button>
+          </div>
+
+          <hr class="modal-divider" />
+
+          <div class="danger-zone">
+            <div class="danger-row">
+              <div>
+                <p class="setting-label">Reset deck progress</p>
+                <p class="setting-desc">Return all cards in this deck to New state.</p>
+              </div>
+              <button id="btn-reset-deck-progress" class="btn-danger-ghost" type="button">Reset</button>
+            </div>
+            <div class="danger-row">
+              <div>
+                <p class="setting-label">Remove deck locally</p>
+                <p class="setting-desc">Deletes cached cards and media from this device.</p>
+              </div>
+              <button id="btn-delete-deck" class="btn-danger-ghost" type="button">Remove</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Non-blocking Toast Region -->
+    <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="true"></div>
+
+    <!-- Zero-build native ES6 entry point -->
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

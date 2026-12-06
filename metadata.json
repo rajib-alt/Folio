@@ -1,0 +1,6 @@
+{
+  "name": "Folio",
+  "description": "Minimalist, mobile-first Anki flashcard web application for GitHub Pages with FSRS-4.5 scheduling, offline IndexedDB caching, and GitHub repository sync.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
