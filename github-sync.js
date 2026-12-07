@@ -12,6 +12,59 @@ const GITHUB_API_BASE = 'https://api.github.com';
 const MAX_STORED_LOGS = 10000;
 
 /**
+ * Normalizes user-entered GitHub owner/repo/branch/token values.
+ * Handles pasted GitHub URLs (e.g. "https://github.com/user/repo") cleanly.
+ */
+export function normalizeGitHubConfig(raw = {}) {
+  let owner = String(raw.owner || '').trim();
+  let repo = String(raw.repo || '').trim();
+  const branch = sanitizeBranchName(raw.branch || 'main') || 'main';
+  const token = typeof raw.token === 'string' ? raw.token.trim() : '';
+
+  const extractFromUrl = (value) => {
+    const match = value.match(/^(?:https?:\/\/)?(?:www\.)?github\.com\/([^/?#\s]+)(?:\/([^/?#\s]+))?/i);
+    if (!match) return null;
+    return {
+      owner: match[1] || '',
+      repo: (match[2] || '').replace(/\.git$/i, ''),
+    };
+  };
+
+  const ownerUrl = extractFromUrl(owner);
+  if (ownerUrl) {
+    owner = ownerUrl.owner;
+    if (ownerUrl.repo && (!repo || extractFromUrl(repo))) {
+      repo = ownerUrl.repo;
+    }
+  }
+
+  const repoUrl = extractFromUrl(repo);
+  if (repoUrl) {
+    if (!owner && repoUrl.owner) owner = repoUrl.owner;
+    repo = repoUrl.repo || repo;
+  }
+
+  // Also handle "owner/repo" pasted into either field
+  if (owner.includes('/') && !owner.includes('://')) {
+    const [o, r] = owner.split('/').filter(Boolean);
+    owner = o || '';
+    if (r && !repo) repo = r.replace(/\.git$/i, '');
+  }
+  if (repo.includes('/') && !repo.includes('://')) {
+    const parts = repo.split('/').filter(Boolean);
+    if (!owner && parts.length >= 2) owner = parts[0];
+    repo = (parts[parts.length - 1] || '').replace(/\.git$/i, '');
+  }
+
+  return {
+    owner: sanitizeRepoSegment(owner.replace(/^@+/, '')),
+    repo: sanitizeRepoSegment(repo.replace(/\.git$/i, '')),
+    branch,
+    token,
+  };
+}
+
+/**
  * Loads saved GitHub repository settings from localStorage.
  */
 export function loadGitHubConfig() {
@@ -20,13 +73,7 @@ export function loadGitHubConfig() {
     if (!raw) {
       return { owner: '', repo: '', branch: 'main', token: '' };
     }
-    const parsed = JSON.parse(raw);
-    return {
-      owner: sanitizeRepoSegment(parsed.owner || ''),
-      repo: sanitizeRepoSegment(parsed.repo || ''),
-      branch: sanitizeBranchName(parsed.branch || 'main') || 'main',
-      token: typeof parsed.token === 'string' ? parsed.token.trim() : '',
-    };
+    return normalizeGitHubConfig(JSON.parse(raw));
   } catch (_) {
     return { owner: '', repo: '', branch: 'main', token: '' };
   }
@@ -36,12 +83,7 @@ export function loadGitHubConfig() {
  * Persists GitHub repository settings in localStorage.
  */
 export function saveGitHubConfig(config) {
-  const clean = {
-    owner: sanitizeRepoSegment(config.owner || ''),
-    repo: sanitizeRepoSegment(config.repo || ''),
-    branch: sanitizeBranchName(config.branch || 'main') || 'main',
-    token: typeof config.token === 'string' ? config.token.trim() : '',
-  };
+  const clean = normalizeGitHubConfig(config);
   localStorage.setItem(CONFIG_STORAGE_KEY, JSON.stringify(clean));
   return clean;
 }
@@ -63,7 +105,8 @@ export function isGitHubConfigured(config) {
 /**
  * Verifies the GitHub PAT and repository/branch access.
  */
-export async function testGitHubConnection(config) {
+export async function testGitHubConnection(rawConfig) {
+  const config = normalizeGitHubConfig(rawConfig);
   assertConfigured(config);
   const { owner, repo, branch } = config;
   const repoUrl = `${GITHUB_API_BASE}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;

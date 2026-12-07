@@ -11,6 +11,7 @@ import {
   createStarterDeckData,
 } from './anki-parser.js';
 import {
+  normalizeGitHubConfig,
   loadGitHubConfig,
   saveGitHubConfig,
   clearGitHubConfig,
@@ -1639,12 +1640,17 @@ function bindEvents() {
 
   dom.formGithub.addEventListener('submit', async (e) => {
     e.preventDefault();
-    const candidate = {
-      owner: dom.inputGhOwner.value.trim(),
-      repo: dom.inputGhRepo.value.trim(),
-      branch: dom.inputGhBranch.value.trim() || 'main',
-      token: dom.inputGhToken.value.trim(),
-    };
+    const candidate = normalizeGitHubConfig({
+      owner: dom.inputGhOwner.value,
+      repo: dom.inputGhRepo.value,
+      branch: dom.inputGhBranch.value || 'main',
+      token: dom.inputGhToken.value,
+    });
+
+    // Reflect cleaned owner/repo/branch back in the inputs if a full URL was pasted
+    dom.inputGhOwner.value = candidate.owner;
+    dom.inputGhRepo.value = candidate.repo;
+    dom.inputGhBranch.value = candidate.branch;
 
     if (!candidate.owner || !candidate.repo || !candidate.token) {
       showInlineFeedback('Enter your GitHub username, repository name, and Personal Access Token.', 'error');
