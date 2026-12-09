@@ -417,6 +417,23 @@ export function mergeProgressPayloads(localData, remoteData) {
   const primarySettings = localSettingsTs >= remoteSettingsTs ? local.settings : remote.settings;
   const secondarySettings = localSettingsTs >= remoteSettingsTs ? remote.settings : local.settings;
 
+  // Merge custom sections cleanly while preserving order
+  const primarySections = Array.isArray(primarySettings.sections) ? primarySettings.sections : null;
+  const secondarySections = Array.isArray(secondarySettings.sections) ? secondarySettings.sections : null;
+  let mergedSections = primarySections || secondarySections || null;
+  if (primarySections && secondarySections) {
+    const seenIds = new Set(primarySections.map((s) => s.id));
+    mergedSections = [
+      ...primarySections,
+      ...secondarySections.filter((s) => s && s.id && !seenIds.has(s.id)),
+    ];
+  }
+
+  const mergedDeckMeta = {
+    ...(secondarySettings.deckMeta || {}),
+    ...(primarySettings.deckMeta || {}),
+  };
+
   const mergedSettings = {
     dailyNewLimit: Number.isFinite(primarySettings.dailyNewLimit)
       ? primarySettings.dailyNewLimit
@@ -425,6 +442,8 @@ export function mergeProgressPayloads(localData, remoteData) {
       ...(secondarySettings.perDeckLimits || {}),
       ...(primarySettings.perDeckLimits || {}),
     },
+    ...(mergedSections ? { sections: mergedSections } : {}),
+    deckMeta: mergedDeckMeta,
     swipeEnabled:
       typeof primarySettings.swipeEnabled === 'boolean' ? primarySettings.swipeEnabled : true,
     autoPlayAudio:
@@ -453,6 +472,7 @@ function normalizePayload(raw) {
       settings: {
         dailyNewLimit: 50,
         perDeckLimits: {},
+        deckMeta: {},
         swipeEnabled: true,
         autoPlayAudio: true,
         updatedAt: new Date(0).toISOString(),
@@ -469,6 +489,7 @@ function normalizePayload(raw) {
     settings: raw.settings || {
       dailyNewLimit: 50,
       perDeckLimits: {},
+      deckMeta: {},
       swipeEnabled: true,
       autoPlayAudio: true,
       updatedAt: new Date(0).toISOString(),

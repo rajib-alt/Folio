@@ -48,7 +48,7 @@
   <body>
     <div id="app" class="app-shell">
       <!-- Top Bar -->
-      <header class="topbar" role="banner">
+      <header id="app-topbar" class="topbar" role="banner">
         <div class="topbar-inner">
           <button
             id="btn-brand-home"
@@ -58,6 +58,8 @@
           >
             Folio
           </button>
+
+          <nav id="section-nav-desktop" class="section-nav section-nav-desktop" aria-label="Sections"></nav>
 
           <div class="topbar-actions">
             <button
@@ -105,16 +107,64 @@
             </button>
           </div>
         </div>
+        <nav id="section-nav-mobile" class="section-nav-mobile" aria-label="Sections"></nav>
       </header>
 
-      <!-- HOME VIEW -->
-      <main id="view-home" class="view view-home" aria-label="Deck Library">
+      <!-- HOME / LANDING VIEW (Recent Activity + All Decks, or Subject Section) -->
+      <main id="view-home" class="view view-home" aria-label="Recent Activity and Deck Library">
+        <!-- RECENT ACTIVITY TOP OVERVIEW (visible on Recent Activity landing page) -->
+        <section id="home-activity-overview" class="activity-overview" aria-label="Recent Activity">
+          <div class="section-header activity-header">
+            <div>
+              <h1 class="page-title">Recent Activity</h1>
+              <p id="activity-subtitle" class="meta-line">Daily review rhythm and recall accuracy</p>
+            </div>
+
+            <div class="segmented" role="group" aria-label="Activity timeframe">
+              <button class="segmented-btn active" type="button" data-activity-range="7">7 Days</button>
+              <button class="segmented-btn" type="button" data-activity-range="14">14 Days</button>
+              <button class="segmented-btn" type="button" data-activity-range="30">30 Days</button>
+            </div>
+          </div>
+
+          <!-- Key Activity Metrics Strip -->
+          <section class="activity-kpi-strip" aria-label="Activity Summary">
+            <div class="activity-kpi">
+              <span id="activity-total-period" class="metric-value mono-num">0</span>
+              <span id="activity-total-label" class="metric-label">Reviews (7 days)</span>
+            </div>
+            <div class="activity-kpi">
+              <span id="activity-daily-avg" class="metric-value mono-num">0</span>
+              <span class="metric-label">Daily average</span>
+            </div>
+            <div class="activity-kpi">
+              <span id="activity-retention-rate" class="metric-value mono-num">—</span>
+              <span class="metric-label">Recall accuracy</span>
+            </div>
+            <div class="activity-kpi">
+              <span id="activity-streak" class="metric-value mono-num">0</span>
+              <span class="metric-label">Day streak</span>
+            </div>
+          </section>
+
+          <!-- Interactive Daily Reviews Graph -->
+          <section class="activity-chart-section" aria-labelledby="activity-chart-heading">
+            <div class="activity-chart-head">
+              <div>
+                <h2 id="activity-chart-heading" class="aside-heading">Cards Reviewed per Day</h2>
+                <p id="activity-chart-detail" class="meta-line">Hover or tap any day bar to inspect details</p>
+              </div>
+            </div>
+            <div id="activity-chart-container" class="activity-chart-container"></div>
+          </section>
+        </section>
+
         <div class="home-layout">
           <!-- Primary Column: Decks & Upload -->
           <section class="home-primary" aria-labelledby="decks-heading">
             <div class="section-header">
               <div>
-                <h1 id="decks-heading" class="page-title">Decks</h1>
+                <h2 id="decks-heading" class="page-title is-sub">All Decks</h2>
                 <p id="decks-summary-meta" class="meta-line">Loading your study queue...</p>
               </div>
 
@@ -151,14 +201,15 @@
             <!-- Deck List -->
             <div id="deck-list" class="deck-list" role="list"></div>
 
-            <!-- Empty State (shown if all decks are removed) -->
+            <!-- Empty State (shown if section or library has no decks) -->
             <div id="deck-empty-state" class="empty-state hidden">
-              <h2 class="empty-title">No decks loaded yet</h2>
-              <p class="empty-body">
+              <h2 id="deck-empty-title" class="empty-title">No decks loaded yet</h2>
+              <p id="deck-empty-body" class="empty-body">
                 Drop an Anki <code>.apkg</code> archive below, or connect a GitHub repository to auto-load decks from <code>/decks</code>.
               </p>
               <div class="empty-actions">
                 <button id="btn-empty-upload" class="btn-primary" type="button">Choose .apkg File</button>
+                <button id="btn-empty-view-all" class="btn-secondary hidden" type="button">View Recent Activity</button>
                 <button id="btn-empty-starter" class="btn-secondary" type="button">Load Starter Deck</button>
               </div>
             </div>
@@ -239,6 +290,26 @@
             </section>
           </aside>
         </div>
+
+        <!-- RECENT ACTIVITY BREAKDOWNS & SESSIONS (visible on Recent Activity landing page) -->
+        <section id="home-activity-details" class="activity-details" aria-label="Study Breakdown and Sessions">
+          <div class="activity-two-col">
+            <section class="activity-panel" aria-labelledby="activity-sections-heading">
+              <h2 id="activity-sections-heading" class="aside-heading">Reviews by Section</h2>
+              <div id="activity-by-section" class="breakdown-list"></div>
+            </section>
+
+            <section class="activity-panel" aria-labelledby="activity-ratings-heading">
+              <h2 id="activity-ratings-heading" class="aside-heading">Rating Distribution</h2>
+              <div id="activity-rating-breakdown" class="breakdown-list"></div>
+            </section>
+          </div>
+
+          <section class="activity-panel activity-feed-panel" aria-labelledby="activity-feed-heading">
+            <h2 id="activity-feed-heading" class="aside-heading">Recent Study Sessions</h2>
+            <div id="activity-recent-list" class="activity-feed-list"></div>
+          </section>
+        </section>
       </main>
 
       <!-- STUDY VIEW -->
@@ -493,6 +564,32 @@
 
           <hr class="modal-divider" />
 
+          <!-- Sections -->
+          <section class="settings-section" aria-labelledby="settings-sections-heading">
+            <h3 id="settings-sections-heading" class="settings-heading">Sections</h3>
+            <p class="setting-desc">Add custom sections to the top navigation bar. Removing a custom section keeps its decks in Recent Activity.</p>
+            <form id="form-add-section" novalidate>
+              <label class="field">
+                <span class="field-label">New Section Name</span>
+                <div class="inline-form-row">
+                  <input
+                    id="input-new-section-name"
+                    class="field-input"
+                    type="text"
+                    maxlength="32"
+                    placeholder="e.g. Science, History, Vocab"
+                    autocomplete="off"
+                  />
+                  <button id="btn-add-section" class="btn-primary" type="submit">Add</button>
+                </div>
+              </label>
+              <div id="section-form-feedback" class="inline-feedback hidden" role="status"></div>
+            </form>
+            <div id="section-manage-list" class="section-manage-list"></div>
+          </section>
+
+          <hr class="modal-divider" />
+
           <!-- Appearance -->
           <section class="settings-section">
             <div class="setting-row">
@@ -521,12 +618,12 @@
       </div>
     </div>
 
-    <!-- PER-DECK OPTIONS MODAL -->
+    <!-- PER-DECK OPTIONS MODAL (RENAME, ASSIGN SECTION, DAILY LIMIT) -->
     <div id="modal-deck" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="deck-modal-title">
       <div class="modal-sheet modal-sheet-sm">
         <div class="sheet-handle" aria-hidden="true"></div>
         <div class="modal-header">
-          <h2 id="deck-modal-title" class="modal-title">Deck Options</h2>
+          <h2 id="deck-modal-title" class="modal-title">Edit Deck</h2>
           <button id="btn-close-deck-modal" class="icon-btn" type="button" aria-label="Close deck options">
             <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M18 6 6 18M6 6l12 12" />
@@ -536,6 +633,23 @@
 
         <div class="modal-body">
           <p id="deck-modal-meta" class="meta-line"></p>
+
+          <label class="field">
+            <span class="field-label">Deck Name</span>
+            <input
+              id="input-deck-name"
+              class="field-input"
+              type="text"
+              maxlength="100"
+              placeholder="Enter deck name"
+              autocomplete="off"
+            />
+          </label>
+
+          <label class="field">
+            <span class="field-label">Assign to Section</span>
+            <select id="select-deck-section" class="field-input field-select"></select>
+          </label>
 
           <div class="setting-row">
             <div class="setting-info">
@@ -553,7 +667,7 @@
           </div>
 
           <div class="form-actions">
-            <button id="btn-save-deck-options" class="btn-primary" type="button">Save Limit</button>
+            <button id="btn-save-deck-options" class="btn-primary" type="button">Save Changes</button>
           </div>
 
           <hr class="modal-divider" />

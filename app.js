@@ -173,8 +173,20 @@ const db = new FolioDB();
 
 const LEARN_AHEAD_MS = 20 * 60 * 1000; // 20 min Anki-style learn-ahead window
 
+const DEFAULT_SECTIONS = [
+  { id: 'bangla', name: 'Bangla', builtin: true },
+  { id: 'english', name: 'English', builtin: true },
+  { id: 'gk', name: 'GK', builtin: true },
+  { id: 'math', name: 'Math', builtin: true },
+];
+
+const RESERVED_SECTION_NAMES = new Set(['all', 'all decks', 'recent activity', 'recent-activity', 'unassigned']);
+
 const appState = {
   view: 'home', // 'home' | 'study'
+  activeSection: 'recent-activity', // 'recent-activity' (landing page with All Decks + Activity graph) | sectionId
+  activityRange: 7, // 7 | 14 | 30
+  selectedChartDay: null,
   theme: document.documentElement.getAttribute('data-theme') === 'light' ? 'light' : 'dark',
   decks: [],
   cardsByDeck: new Map(),
@@ -188,6 +200,8 @@ const appState = {
   settings: {
     dailyNewLimit: 50,
     perDeckLimits: {},
+    sections: DEFAULT_SECTIONS.map((s) => ({ ...s })),
+    deckMeta: {}, // { [deckId]: { name?: string, sectionId?: string } }
     swipeEnabled: true,
     autoPlayAudio: true,
     updatedAt: new Date(0).toISOString(),
@@ -209,10 +223,11 @@ const appState = {
     currentSideAudioUrls: [],
   },
 
-  // Deck modal state
+  // Deck & Section modal state
   activeDeckModalId: null,
   confirmResetPending: false,
   confirmDeletePending: false,
+  confirmDeleteSectionId: null,
 };
 
 // ============================================================================
@@ -220,11 +235,16 @@ const appState = {
 // ============================================================================
 
 const dom = {
+  topbar: document.getElementById('app-topbar'),
   viewHome: document.getElementById('view-home'),
+  homeActivityOverview: document.getElementById('home-activity-overview'),
+  homeActivityDetails: document.getElementById('home-activity-details'),
   viewStudy: document.getElementById('view-study'),
 
   // Topbar
   btnBrandHome: document.getElementById('btn-brand-home'),
+  sectionNavDesktop: document.getElementById('section-nav-desktop'),
+  sectionNavMobile: document.getElementById('section-nav-mobile'),
   btnSyncHeader: document.getElementById('btn-sync-header'),
   syncStatusLabel: document.getElementById('sync-status-label'),
   btnThemeToggle: document.getElementById('btn-theme-toggle'),
@@ -233,6 +253,7 @@ const dom = {
   btnOpenSettings: document.getElementById('btn-open-settings'),
 
   // Home
+  decksHeading: document.getElementById('decks-heading'),
   decksSummaryMeta: document.getElementById('decks-summary-meta'),
   apkgFileInput: document.getElementById('apkg-file-input'),
   btnUploadApkg: document.getElementById('btn-upload-apkg'),
@@ -242,10 +263,26 @@ const dom = {
   importProgressFill: document.getElementById('import-progress-fill'),
   deckList: document.getElementById('deck-list'),
   deckEmptyState: document.getElementById('deck-empty-state'),
+  deckEmptyTitle: document.getElementById('deck-empty-title'),
+  deckEmptyBody: document.getElementById('deck-empty-body'),
   btnEmptyUpload: document.getElementById('btn-empty-upload'),
+  btnEmptyViewAll: document.getElementById('btn-empty-view-all'),
   btnEmptyStarter: document.getElementById('btn-empty-starter'),
   dropzone: document.getElementById('dropzone'),
   dropzoneLabel: document.getElementById('dropzone-label'),
+
+  // Recent Activity View
+  activitySubtitle: document.getElementById('activity-subtitle'),
+  activityTotalPeriod: document.getElementById('activity-total-period'),
+  activityTotalLabel: document.getElementById('activity-total-label'),
+  activityDailyAvg: document.getElementById('activity-daily-avg'),
+  activityRetentionRate: document.getElementById('activity-retention-rate'),
+  activityStreak: document.getElementById('activity-streak'),
+  activityChartDetail: document.getElementById('activity-chart-detail'),
+  activityChartContainer: document.getElementById('activity-chart-container'),
+  activityBySection: document.getElementById('activity-by-section'),
+  activityRatingBreakdown: document.getElementById('activity-rating-breakdown'),
+  activityRecentList: document.getElementById('activity-recent-list'),
 
   // Home Aside
   statStudiedToday: document.getElementById('stat-studied-today'),
@@ -311,11 +348,19 @@ const dom = {
   btnCloseDeckModal: document.getElementById('btn-close-deck-modal'),
   deckModalTitle: document.getElementById('deck-modal-title'),
   deckModalMeta: document.getElementById('deck-modal-meta'),
+  inputDeckName: document.getElementById('input-deck-name'),
+  selectDeckSection: document.getElementById('select-deck-section'),
   deckGlobalLimitRef: document.getElementById('deck-global-limit-ref'),
   inputDeckNewLimit: document.getElementById('input-deck-new-limit'),
   btnSaveDeckOptions: document.getElementById('btn-save-deck-options'),
   btnResetDeckProgress: document.getElementById('btn-reset-deck-progress'),
   btnDeleteDeck: document.getElementById('btn-delete-deck'),
+
+  // Manage Sections (inside Settings Modal)
+  formAddSection: document.getElementById('form-add-section'),
+  inputNewSectionName: document.getElementById('input-new-section-name'),
+  sectionFormFeedback: document.getElementById('section-form-feedback'),
+  sectionManageList: document.getElementById('section-manage-list'),
 
   toastRegion: document.getElementById('toast-region'),
 };
@@ -339,12 +384,49 @@ async function init() {
   }
 
   refreshSyncIndicators();
+  renderSectionNav();
   renderHome();
 
   // Auto-load decks & merge progress from GitHub on startup if connected & online
   if (isGitHubConfigured(appState.githubConfig) && navigator.onLine) {
     syncWithGitHub({ silent: true, pullDecks: true });
   }
+}
+
+function ensureSections(rawSections) {
+  const result = DEFAULT_SECTIONS.map((s) => ({ ...s }));
+  const seen = new Set(result.map((s) => s.id));
+
+  if (Array.isArray(rawSections)) {
+    for (const s of rawSections) {
+      if (!s || typeof s.id !== 'string' || typeof s.name !== 'string') continue;
+      const cleanName = s.name.trim();
+      const cleanId = s.id.trim();
+      if (!cleanName || !cleanId || seen.has(cleanId)) continue;
+      if (RESERVED_SECTION_NAMES.has(cleanName.toLowerCase()) || cleanId === 'recent-activity' || cleanId === 'all') {
+        continue;
+      }
+      seen.add(cleanId);
+      result.push({ id: cleanId, name: cleanName, builtin: false });
+    }
+  }
+  return result;
+}
+
+function getDeckDisplayName(deck) {
+  const custom = appState.settings.deckMeta?.[deck.id]?.name;
+  return custom && custom.trim() ? custom.trim() : deck.name;
+}
+
+function getDeckSectionId(deckId) {
+  const secId = appState.settings.deckMeta?.[deckId]?.sectionId;
+  if (!secId || secId === 'recent-activity' || secId === 'all') return '';
+  return appState.settings.sections.some((s) => s.id === secId) ? secId : '';
+}
+
+function getSectionName(sectionId) {
+  const found = appState.settings.sections.find((s) => s.id === sectionId);
+  return found ? found.name : '';
 }
 
 async function loadStateFromDB() {
@@ -361,7 +443,20 @@ async function loadStateFromDB() {
       db.getMeta('lastSyncedAt', null),
     ]);
 
-  appState.decks = decks.sort((a, b) => a.name.localeCompare(b.name));
+  if (savedSettings) {
+    appState.settings = {
+      ...appState.settings,
+      ...savedSettings,
+      perDeckLimits: savedSettings.perDeckLimits || {},
+      sections: ensureSections(savedSettings.sections),
+      deckMeta: savedSettings.deckMeta || {},
+    };
+  } else {
+    appState.settings.sections = ensureSections(appState.settings.sections);
+    appState.settings.deckMeta = appState.settings.deckMeta || {};
+  }
+
+  appState.decks = decks.sort((a, b) => getDeckDisplayName(a).localeCompare(getDeckDisplayName(b)));
   appState.cardsByDeck = new Map();
   for (const card of allCards) {
     if (!appState.cardsByDeck.has(card.deckId)) {
@@ -382,14 +477,6 @@ async function loadStateFromDB() {
   appState.dailyReviews = dailyRev || {};
   appState.syncedRepoFiles = syncedFiles || {};
   appState.lastSyncedAt = lastSync || null;
-
-  if (savedSettings) {
-    appState.settings = {
-      ...appState.settings,
-      ...savedSettings,
-      perDeckLimits: savedSettings.perDeckLimits || {},
-    };
-  }
 }
 
 async function seedStarterDeck() {
@@ -498,6 +585,448 @@ function calculateDailyStreak() {
   return streak;
 }
 
+// ============================================================================
+// 5B. Top Navigation Bar Sections & Recent Activity View
+// ============================================================================
+
+function renderSectionNav() {
+  const containers = [dom.sectionNavDesktop, dom.sectionNavMobile].filter(Boolean);
+  const subjectItems = appState.settings.sections.map((s) => ({ id: s.id, label: s.name }));
+
+  for (const navEl of containers) {
+    navEl.textContent = '';
+
+    // Landing page: Recent Activity (Activity graph + All Decks)
+    const activityBtn = document.createElement('button');
+    activityBtn.type = 'button';
+    activityBtn.className = `nav-link${appState.activeSection === 'recent-activity' && appState.view !== 'study' ? ' is-active' : ''}`;
+    activityBtn.textContent = 'Recent Activity';
+    activityBtn.setAttribute('aria-current', appState.activeSection === 'recent-activity' ? 'page' : 'false');
+    activityBtn.addEventListener('click', () => selectSection('recent-activity'));
+    navEl.appendChild(activityBtn);
+
+    const divider = document.createElement('span');
+    divider.className = 'nav-divider';
+    divider.setAttribute('aria-hidden', 'true');
+    navEl.appendChild(divider);
+
+    // Subject sections (Bangla, English, GK, Math, + user custom sections)
+    for (const item of subjectItems) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `nav-link${appState.activeSection === item.id && appState.view !== 'study' ? ' is-active' : ''}`;
+      btn.textContent = item.label;
+      btn.setAttribute('aria-current', appState.activeSection === item.id ? 'page' : 'false');
+      btn.addEventListener('click', () => selectSection(item.id));
+      navEl.appendChild(btn);
+    }
+  }
+}
+
+function selectSection(sectionId) {
+  if (appState.view === 'study') {
+    cleanupStudyResources();
+    dom.topbar.classList.remove('is-studying');
+    dom.viewStudy.classList.add('hidden');
+  }
+
+  appState.activeSection = sectionId;
+  appState.view = 'home';
+  dom.viewHome.classList.remove('hidden');
+  renderSectionNav();
+  renderHome();
+}
+
+function renderActivityView() {
+  const range = appState.activityRange || 7;
+  const days = buildRecentDaysSeries(range);
+
+  // Sync active range button styles
+  document.querySelectorAll('button[data-activity-range]').forEach((btn) => {
+    const val = Number(btn.getAttribute('data-activity-range'));
+    btn.classList.toggle('active', val === range);
+  });
+
+  const totalReviews = days.reduce((sum, d) => sum + d.total, 0);
+  const dailyAvg = Math.round((totalReviews / range) * 10) / 10;
+  const streak = calculateDailyStreak();
+
+  // Compute recall accuracy & rating breakdown from logs in this period
+  const cutoffMs = days[0].startMs;
+  const periodLogs = appState.reviewLogs.filter((l) => {
+    const ts = Date.parse(l.review);
+    return Number.isFinite(ts) && ts >= cutoffMs;
+  });
+
+  const ratingCounts = { 1: 0, 2: 0, 3: 0, 4: 0 };
+  for (const log of periodLogs) {
+    const r = Number(log.rating);
+    if (r >= 1 && r <= 4) ratingCounts[r] += 1;
+  }
+  const loggedTotal = ratingCounts[1] + ratingCounts[2] + ratingCounts[3] + ratingCounts[4];
+  const passedCount = ratingCounts[2] + ratingCounts[3] + ratingCounts[4];
+  const retentionText = loggedTotal > 0 ? `${Math.round((passedCount / loggedTotal) * 100)}%` : '—';
+
+  dom.activityTotalPeriod.textContent = String(totalReviews);
+  dom.activityTotalLabel.textContent = `Reviews (${range} days)`;
+  dom.activityDailyAvg.textContent = String(dailyAvg);
+  dom.activityRetentionRate.textContent = retentionText;
+  dom.activityStreak.textContent = String(streak);
+  dom.activitySubtitle.textContent =
+    totalReviews > 0
+      ? `${totalReviews} ${totalReviews === 1 ? 'review' : 'reviews'} across the last ${range} days`
+      : 'Study a few cards to populate your daily review chart';
+
+  renderActivitySvgChart(days, range);
+  renderSectionBreakdown(periodLogs);
+  renderRatingBreakdown(ratingCounts, loggedTotal);
+  renderRecentSessionsFeed();
+}
+
+function buildRecentDaysSeries(rangeDays) {
+  const today = new Date();
+  const series = [];
+  const dayMap = new Map();
+
+  for (let i = rangeDays - 1; i >= 0; i -= 1) {
+    const d = new Date(today.getFullYear(), today.getMonth(), today.getDate() - i);
+    const key = getTodayKey(d);
+    const entry = {
+      key,
+      date: d,
+      startMs: d.getTime(),
+      shortLabel: d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }),
+      weekday: d.toLocaleDateString(undefined, { weekday: 'short' }),
+      total: Number(appState.dailyReviews[key] || 0),
+      ratings: { 1: 0, 2: 0, 3: 0, 4: 0 },
+    };
+    series.push(entry);
+    dayMap.set(key, entry);
+  }
+
+  for (const log of appState.reviewLogs) {
+    if (!log || !log.review) continue;
+    const d = new Date(log.review);
+    if (Number.isNaN(d.getTime())) continue;
+    const key = getTodayKey(d);
+    const bucket = dayMap.get(key);
+    if (!bucket) continue;
+    const r = Number(log.rating);
+    if (r >= 1 && r <= 4) bucket.ratings[r] += 1;
+  }
+
+  for (const bucket of series) {
+    const fromLogs = bucket.ratings[1] + bucket.ratings[2] + bucket.ratings[3] + bucket.ratings[4];
+    bucket.total = Math.max(bucket.total, fromLogs);
+  }
+
+  return series;
+}
+
+function renderActivitySvgChart(days, range) {
+  dom.activityChartContainer.textContent = '';
+
+  const width = 680;
+  const height = 216;
+  const padLeft = 36;
+  const padRight = 14;
+  const padTop = 18;
+  const padBottom = 34;
+  const plotW = width - padLeft - padRight;
+  const plotH = height - padTop - padBottom;
+
+  const maxVal = Math.max(...days.map((d) => d.total), 0);
+  const yMax = maxVal <= 4 ? 4 : Math.ceil(maxVal / 5) * 5;
+
+  const svgNS = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(svgNS, 'svg');
+  svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
+  svg.setAttribute('class', 'activity-svg');
+  svg.setAttribute('role', 'img');
+  svg.setAttribute('aria-label', `Daily cards reviewed over the last ${range} days`);
+
+  // Horizontal grid lines & Y axis labels (0, mid, max)
+  const ticks = [0, Math.round(yMax / 2), yMax];
+  for (const val of ticks) {
+    const y = padTop + plotH - (val / yMax) * plotH;
+    const line = document.createElementNS(svgNS, 'line');
+    line.setAttribute('x1', String(padLeft));
+    line.setAttribute('x2', String(width - padRight));
+    line.setAttribute('y1', String(y));
+    line.setAttribute('y2', String(y));
+    line.setAttribute('class', 'chart-grid-line');
+    svg.appendChild(line);
+
+    const lbl = document.createElementNS(svgNS, 'text');
+    lbl.setAttribute('x', String(padLeft - 8));
+    lbl.setAttribute('y', String(y + 4));
+    lbl.setAttribute('text-anchor', 'end');
+    lbl.setAttribute('class', 'chart-axis-label');
+    lbl.textContent = String(val);
+    svg.appendChild(lbl);
+  }
+
+  const slotW = plotW / days.length;
+  const barW = Math.max(6, Math.min(34, slotW * 0.62));
+  const labelEvery = range <= 7 ? 1 : range <= 14 ? 2 : 5;
+
+  const updateDetailText = (day) => {
+    appState.selectedChartDay = day.key;
+    const hasRatings = day.ratings[1] + day.ratings[2] + day.ratings[3] + day.ratings[4] > 0;
+    if (day.total === 0) {
+      dom.activityChartDetail.textContent = `${day.weekday}, ${day.shortLabel} — No reviews`;
+    } else if (hasRatings) {
+      dom.activityChartDetail.textContent = `${day.weekday}, ${day.shortLabel} — ${day.total} ${day.total === 1 ? 'review' : 'reviews'} (Good: ${day.ratings[3]} · Easy: ${day.ratings[4]} · Hard: ${day.ratings[2]} · Again: ${day.ratings[1]})`;
+    } else {
+      dom.activityChartDetail.textContent = `${day.weekday}, ${day.shortLabel} — ${day.total} ${day.total === 1 ? 'review' : 'reviews'}`;
+    }
+  };
+
+  days.forEach((day, idx) => {
+    const cx = padLeft + idx * slotW + slotW / 2;
+    const x = cx - barW / 2;
+    const barH = day.total > 0 ? Math.max(4, (day.total / yMax) * plotH) : 0;
+    const y = padTop + plotH - barH;
+
+    const g = document.createElementNS(svgNS, 'g');
+    g.setAttribute('class', `chart-bar-group${appState.selectedChartDay === day.key ? ' is-selected' : ''}`);
+    g.setAttribute('tabindex', '0');
+    g.setAttribute('role', 'button');
+    g.setAttribute('aria-label', `${day.shortLabel}: ${day.total} reviews`);
+
+    // Subtle full-height bar track for clean hover hitbox
+    const bgRect = document.createElementNS(svgNS, 'rect');
+    bgRect.setAttribute('x', String(x));
+    bgRect.setAttribute('y', String(padTop));
+    bgRect.setAttribute('width', String(barW));
+    bgRect.setAttribute('height', String(plotH));
+    bgRect.setAttribute('class', 'chart-bar-bg');
+    g.appendChild(bgRect);
+
+    if (barH > 0) {
+      const fillRect = document.createElementNS(svgNS, 'rect');
+      fillRect.setAttribute('x', String(x));
+      fillRect.setAttribute('y', String(y));
+      fillRect.setAttribute('width', String(barW));
+      fillRect.setAttribute('height', String(barH));
+      fillRect.setAttribute('class', 'chart-bar-fill');
+      g.appendChild(fillRect);
+    }
+
+    const selectBar = () => {
+      svg.querySelectorAll('.chart-bar-group.is-selected').forEach((el) => el.classList.remove('is-selected'));
+      g.classList.add('is-selected');
+      updateDetailText(day);
+    };
+
+    g.addEventListener('mouseenter', selectBar);
+    g.addEventListener('click', selectBar);
+    g.addEventListener('focus', selectBar);
+    g.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        selectBar();
+      }
+    });
+
+    svg.appendChild(g);
+
+    // X-axis date label
+    if (idx % labelEvery === 0 || idx === days.length - 1) {
+      const xLbl = document.createElementNS(svgNS, 'text');
+      xLbl.setAttribute('x', String(cx));
+      xLbl.setAttribute('y', String(height - 10));
+      xLbl.setAttribute('text-anchor', 'middle');
+      xLbl.setAttribute('class', 'chart-axis-label');
+      xLbl.textContent = range <= 7 ? day.weekday : day.shortLabel;
+      svg.appendChild(xLbl);
+    }
+  });
+
+  dom.activityChartContainer.appendChild(svg);
+
+  // Set default detail text to today or most recent active day
+  const latestActive = [...days].reverse().find((d) => d.total > 0) || days[days.length - 1];
+  if (latestActive) {
+    updateDetailText(latestActive);
+  }
+
+  if (maxVal === 0) {
+    const emptyNote = document.createElement('p');
+    emptyNote.className = 'chart-empty-note';
+    emptyNote.textContent = 'No reviews logged in this timeframe yet. Complete a card in any deck to see your progress graph.';
+    dom.activityChartContainer.appendChild(emptyNote);
+  }
+}
+
+function renderSectionBreakdown(periodLogs) {
+  dom.activityBySection.textContent = '';
+
+  const countsBySection = new Map();
+  for (const s of appState.settings.sections) {
+    countsBySection.set(s.id, { name: s.name, count: 0 });
+  }
+  countsBySection.set('unassigned', { name: 'Unassigned', count: 0 });
+
+  for (const log of periodLogs) {
+    const secId = log.deckId ? getDeckSectionId(log.deckId) : '';
+    const key = secId && countsBySection.has(secId) ? secId : 'unassigned';
+    countsBySection.get(key).count += 1;
+  }
+
+  const rows = Array.from(countsBySection.values()).filter((r) => r.count > 0 || r.name !== 'Unassigned');
+  const maxCount = Math.max(...rows.map((r) => r.count), 1);
+
+  for (const row of rows) {
+    const item = document.createElement('div');
+    item.className = 'breakdown-item';
+
+    const top = document.createElement('div');
+    top.className = 'breakdown-top';
+
+    const nameEl = document.createElement('span');
+    nameEl.className = 'breakdown-name';
+    nameEl.textContent = row.name;
+
+    const valEl = document.createElement('span');
+    valEl.className = 'breakdown-val mono-num';
+    valEl.textContent = `${row.count} ${row.count === 1 ? 'review' : 'reviews'}`;
+
+    top.appendChild(nameEl);
+    top.appendChild(valEl);
+
+    const track = document.createElement('div');
+    track.className = 'breakdown-track';
+    const fill = document.createElement('div');
+    fill.className = 'breakdown-fill';
+    fill.style.width = `${row.count > 0 ? Math.max(4, Math.round((row.count / maxCount) * 100)) : 0}%`;
+    track.appendChild(fill);
+
+    item.appendChild(top);
+    item.appendChild(track);
+    dom.activityBySection.appendChild(item);
+  }
+}
+
+function renderRatingBreakdown(ratingCounts, total) {
+  dom.activityRatingBreakdown.textContent = '';
+  const defs = [
+    { key: 3, label: 'Good', cls: 'is-good' },
+    { key: 4, label: 'Easy', cls: 'is-easy' },
+    { key: 2, label: 'Hard', cls: 'is-hard' },
+    { key: 1, label: 'Again', cls: 'is-again' },
+  ];
+
+  for (const def of defs) {
+    const count = ratingCounts[def.key] || 0;
+    const pct = total > 0 ? Math.round((count / total) * 100) : 0;
+
+    const item = document.createElement('div');
+    item.className = 'breakdown-item';
+
+    const top = document.createElement('div');
+    top.className = 'breakdown-top';
+
+    const nameEl = document.createElement('span');
+    nameEl.className = 'breakdown-name';
+    nameEl.textContent = def.label;
+
+    const valEl = document.createElement('span');
+    valEl.className = 'breakdown-val mono-num';
+    valEl.textContent = `${count} (${pct}%)`;
+
+    top.appendChild(nameEl);
+    top.appendChild(valEl);
+
+    const track = document.createElement('div');
+    track.className = 'breakdown-track';
+    const fill = document.createElement('div');
+    fill.className = `breakdown-fill ${def.cls}`;
+    fill.style.width = `${pct}%`;
+    track.appendChild(fill);
+
+    item.appendChild(top);
+    item.appendChild(track);
+    dom.activityRatingBreakdown.appendChild(item);
+  }
+}
+
+function renderRecentSessionsFeed() {
+  dom.activityRecentList.textContent = '';
+
+  if (appState.reviewLogs.length === 0) {
+    const empty = document.createElement('p');
+    empty.className = 'meta-line';
+    empty.textContent = 'No study sessions recorded yet.';
+    dom.activityRecentList.appendChild(empty);
+    return;
+  }
+
+  // Group recent logs by (dayKey + deckId)
+  const deckMap = new Map(appState.decks.map((d) => [d.id, d]));
+  const groups = new Map();
+
+  for (let i = appState.reviewLogs.length - 1; i >= 0; i -= 1) {
+    const log = appState.reviewLogs[i];
+    if (!log || !log.review) continue;
+    const d = new Date(log.review);
+    if (Number.isNaN(d.getTime())) continue;
+    const dayKey = getTodayKey(d);
+    const deckId = log.deckId || 'unknown';
+    const groupKey = `${dayKey}::${deckId}`;
+
+    if (!groups.has(groupKey)) {
+      if (groups.size >= 12) continue;
+      groups.set(groupKey, {
+        deckId,
+        dayKey,
+        lastReview: log.review,
+        count: 0,
+        passed: 0,
+      });
+    }
+    const g = groups.get(groupKey);
+    g.count += 1;
+    if (Number(log.rating) >= 2) g.passed += 1;
+  }
+
+  for (const g of groups.values()) {
+    const deck = deckMap.get(g.deckId);
+    const deckTitle = deck ? getDeckDisplayName(deck) : 'Archived Deck';
+    const secName = deck ? getSectionName(getDeckSectionId(deck.id)) : '';
+    const accuracy = Math.round((g.passed / Math.max(1, g.count)) * 100);
+
+    const row = document.createElement('div');
+    row.className = 'activity-feed-row';
+
+    const main = document.createElement('div');
+    main.className = 'activity-feed-main';
+
+    const titleEl = document.createElement('span');
+    titleEl.className = 'activity-feed-deck';
+    titleEl.textContent = deckTitle;
+
+    const metaEl = document.createElement('span');
+    metaEl.className = 'activity-feed-meta';
+    const metaParts = [];
+    if (secName) metaParts.push(secName);
+    metaParts.push(`${accuracy}% recall`);
+    metaParts.push(formatRelativeTime(g.lastReview));
+    metaEl.textContent = metaParts.join(' · ');
+
+    main.appendChild(titleEl);
+    main.appendChild(metaEl);
+
+    const countEl = document.createElement('span');
+    countEl.className = 'activity-feed-count mono-num';
+    countEl.textContent = `${g.count} ${g.count === 1 ? 'card' : 'cards'}`;
+
+    row.appendChild(main);
+    row.appendChild(countEl);
+    dom.activityRecentList.appendChild(row);
+  }
+}
+
 function renderHome() {
   const todayKey = getTodayKey();
   const studiedToday = Number(appState.dailyReviews[todayKey] || 0);
@@ -507,18 +1036,56 @@ function renderHome() {
   dom.statStreakDays.textContent = String(streak);
   dom.statDailyQuota.textContent = `New card limit: ${appState.settings.dailyNewLimit}/day · Reviews: unlimited`;
 
-  // Update dropzone text depending on GitHub connection
+  const isRecentActivity = appState.activeSection === 'recent-activity';
+  const isFilteredSection = !isRecentActivity;
+  const activeSectionName = isFilteredSection ? getSectionName(appState.activeSection) : '';
+
+  // Toggle Recent Activity graph + breakdown panels on the merged landing page
+  dom.homeActivityOverview.classList.toggle('hidden', !isRecentActivity);
+  dom.homeActivityDetails.classList.toggle('hidden', !isRecentActivity);
+  if (isRecentActivity) {
+    renderActivityView();
+  }
+
+  dom.decksHeading.textContent = isFilteredSection && activeSectionName ? activeSectionName : 'All Decks';
+  dom.decksHeading.classList.toggle('is-sub', isRecentActivity);
+
+  // Update dropzone text depending on GitHub connection & active section
   const ghReady = isGitHubConfigured(appState.githubConfig);
-  dom.dropzoneLabel.innerHTML = ghReady
-    ? 'Drop <code>.apkg</code> files to import locally &amp; commit to GitHub <code>/decks</code>'
-    : 'Drop <code>.apkg</code> deck files here to import locally';
+  if (isFilteredSection && activeSectionName) {
+    dom.dropzoneLabel.textContent = ghReady
+      ? `Drop .apkg files to import into ${activeSectionName} & commit to GitHub /decks`
+      : `Drop .apkg deck files here to import directly into ${activeSectionName}`;
+  } else {
+    dom.dropzoneLabel.innerHTML = ghReady
+      ? 'Drop <code>.apkg</code> files to import locally &amp; commit to GitHub <code>/decks</code>'
+      : 'Drop <code>.apkg</code> deck files here to import locally';
+  }
+
+  // Filter decks by active section (Recent Activity shows all decks)
+  const visibleDecks = isFilteredSection
+    ? appState.decks.filter((d) => getDeckSectionId(d.id) === appState.activeSection)
+    : appState.decks;
 
   // Render deck rows safely via DOM construction
   dom.deckList.textContent = '';
 
-  if (appState.decks.length === 0) {
+  if (visibleDecks.length === 0) {
     dom.deckEmptyState.classList.remove('hidden');
-    dom.decksSummaryMeta.textContent = 'No decks cached on this device';
+    if (isFilteredSection && activeSectionName) {
+      dom.deckEmptyTitle.textContent = `No decks in ${activeSectionName} yet`;
+      dom.deckEmptyBody.textContent = `Upload a new .apkg file below to add it directly to ${activeSectionName}, or assign an existing deck from Recent Activity using its menu.`;
+      dom.btnEmptyViewAll.classList.remove('hidden');
+      dom.btnEmptyStarter.classList.add('hidden');
+      dom.decksSummaryMeta.textContent = `0 decks assigned to ${activeSectionName}`;
+    } else {
+      dom.deckEmptyTitle.textContent = 'No decks loaded yet';
+      dom.deckEmptyBody.innerHTML =
+        'Drop an Anki <code>.apkg</code> archive below, or connect a GitHub repository to auto-load decks from <code>/decks</code>.';
+      dom.btnEmptyViewAll.classList.add('hidden');
+      dom.btnEmptyStarter.classList.remove('hidden');
+      dom.decksSummaryMeta.textContent = 'No decks cached on this device';
+    }
     return;
   }
 
@@ -527,8 +1094,12 @@ function renderHome() {
   let totalDueAll = 0;
   let totalCardsAll = 0;
 
-  for (const deck of appState.decks) {
+  for (const deck of visibleDecks) {
     const { counts } = getDeckQueueStats(deck.id);
+    const displayName = getDeckDisplayName(deck);
+    const deckSecId = getDeckSectionId(deck.id);
+    const deckSecName = deckSecId ? getSectionName(deckSecId) : '';
+
     totalDueAll += counts.totalDue;
     totalCardsAll += counts.totalCards;
 
@@ -544,43 +1115,44 @@ function renderHome() {
 
     const titleEl = document.createElement('span');
     titleEl.className = 'deck-row-title';
-    titleEl.textContent = deck.name;
+    titleEl.textContent = displayName;
     mainBtn.appendChild(titleEl);
 
     const countsEl = document.createElement('span');
     countsEl.className = 'deck-row-counts';
 
-    if (counts.totalDue === 0) {
-      const doneSpan = document.createElement('span');
-      doneSpan.className = 'due-done';
-      doneSpan.textContent = `Caught up · ${counts.totalCards} cards`;
-      countsEl.appendChild(doneSpan);
-    } else {
-      const parts = [];
-      parts.push({ cls: 'due-new', text: `${counts.newCount} New` });
-      if (counts.learningCount > 0) {
-        parts.push({ cls: 'due-learning', text: `${counts.learningCount} Learning` });
-      }
-      parts.push({ cls: 'due-review', text: `${counts.reviewCount} Review` });
-
-      parts.forEach((part, idx) => {
-        if (idx > 0) {
-          const sep = document.createElement('span');
-          sep.className = 'meta-sep';
-          sep.setAttribute('aria-hidden', 'true');
-          sep.textContent = '·';
-          countsEl.appendChild(sep);
-        }
-        const span = document.createElement('span');
-        span.className = `${part.cls} mono-num`;
-        span.textContent = part.text;
-        countsEl.appendChild(span);
-      });
+    const parts = [];
+    if (!isFilteredSection && deckSecName) {
+      parts.push({ cls: 'deck-section-tag', text: deckSecName, mono: false });
     }
+
+    if (counts.totalDue === 0) {
+      parts.push({ cls: 'due-done', text: `Caught up · ${counts.totalCards} cards`, mono: false });
+    } else {
+      parts.push({ cls: 'due-new', text: `${counts.newCount} New`, mono: true });
+      if (counts.learningCount > 0) {
+        parts.push({ cls: 'due-learning', text: `${counts.learningCount} Learning`, mono: true });
+      }
+      parts.push({ cls: 'due-review', text: `${counts.reviewCount} Review`, mono: true });
+    }
+
+    parts.forEach((part, idx) => {
+      if (idx > 0) {
+        const sep = document.createElement('span');
+        sep.className = 'meta-sep';
+        sep.setAttribute('aria-hidden', 'true');
+        sep.textContent = '·';
+        countsEl.appendChild(sep);
+      }
+      const span = document.createElement('span');
+      span.className = `${part.cls}${part.mono ? ' mono-num' : ''}`;
+      span.textContent = part.text;
+      countsEl.appendChild(span);
+    });
 
     mainBtn.appendChild(countsEl);
 
-    // Right controls: Study button + Deck options gear
+    // Right controls: Study button + Deck edit/options menu
     const controls = document.createElement('div');
     controls.className = 'deck-row-controls';
 
@@ -593,7 +1165,8 @@ function renderHome() {
     const optBtn = document.createElement('button');
     optBtn.type = 'button';
     optBtn.className = 'icon-btn';
-    optBtn.setAttribute('aria-label', `Options for ${deck.name}`);
+    optBtn.setAttribute('aria-label', `Edit or assign ${displayName}`);
+    optBtn.title = 'Rename, assign section, or edit deck';
     optBtn.innerHTML =
       '<svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="1.5"/><circle cx="19" cy="12" r="1.5"/><circle cx="5" cy="12" r="1.5"/></svg>';
     optBtn.addEventListener('click', (e) => {
@@ -611,8 +1184,8 @@ function renderHome() {
 
   dom.decksSummaryMeta.textContent =
     totalDueAll > 0
-      ? `${totalDueAll} due across ${appState.decks.length} ${appState.decks.length === 1 ? 'deck' : 'decks'} · ${totalCardsAll} cards cached`
-      : `All caught up · ${appState.decks.length} ${appState.decks.length === 1 ? 'deck' : 'decks'} (${totalCardsAll} cards)`;
+      ? `${totalDueAll} due across ${visibleDecks.length} ${visibleDecks.length === 1 ? 'deck' : 'decks'} · ${totalCardsAll} cards`
+      : `All caught up · ${visibleDecks.length} ${visibleDecks.length === 1 ? 'deck' : 'decks'} (${totalCardsAll} cards)`;
 }
 
 // ============================================================================
@@ -646,6 +1219,21 @@ async function importSingleApkg(file) {
     await db.putMany('decks', decks);
     await db.putMany('cards', cards);
     await db.putMany('media', mediaEntries);
+
+    // If user uploaded while inside a subject section (not All / Recent Activity), auto-assign deck(s) to it
+    if (
+      appState.activeSection !== 'all' &&
+      appState.activeSection !== 'recent-activity' &&
+      appState.settings.sections.some((s) => s.id === appState.activeSection)
+    ) {
+      for (const d of decks) {
+        const existingMeta = appState.settings.deckMeta[d.id] || {};
+        if (!existingMeta.sectionId) {
+          appState.settings.deckMeta[d.id] = { ...existingMeta, sectionId: appState.activeSection };
+        }
+      }
+      await persistSettings();
+    }
 
     await loadStateFromDB();
     renderHome();
@@ -713,9 +1301,10 @@ async function startStudySession(deckId) {
     currentSideAudioUrls: [],
   };
 
+  dom.topbar.classList.add('is-studying');
   dom.viewHome.classList.add('hidden');
   dom.viewStudy.classList.remove('hidden');
-  dom.studyDeckName.textContent = deck.name;
+  dom.studyDeckName.textContent = getDeckDisplayName(deck);
   dom.btnStudyUndo.disabled = true;
 
   await loadNextStudyCard();
@@ -723,9 +1312,11 @@ async function startStudySession(deckId) {
 
 function exitStudySession() {
   cleanupStudyResources();
-  appState.view = 'home';
+  dom.topbar.classList.remove('is-studying');
   dom.viewStudy.classList.add('hidden');
+  appState.view = 'home';
   dom.viewHome.classList.remove('hidden');
+  renderSectionNav();
   renderHome();
 }
 
@@ -1340,6 +1931,7 @@ async function syncWithGitHub({ silent = false, pullDecks = true } = {}) {
     await db.setMeta('lastSyncedAt', appState.lastSyncedAt);
 
     setSyncStatus('synced');
+    renderSectionNav();
     if (appState.view === 'home') {
       renderHome();
     }
@@ -1471,11 +2063,17 @@ function openSettingsModal() {
   dom.toggleSwipe.setAttribute('aria-checked', String(Boolean(appState.settings.swipeEnabled)));
   dom.toggleAutoplay.setAttribute('aria-checked', String(Boolean(appState.settings.autoPlayAudio)));
 
+  appState.confirmDeleteSectionId = null;
+  dom.inputNewSectionName.value = '';
+  dom.sectionFormFeedback.classList.add('hidden');
+  renderSectionManageList();
+
   dom.modalSettings.classList.remove('hidden');
 }
 
 function closeSettingsModal() {
   dom.modalSettings.classList.add('hidden');
+  appState.confirmDeleteSectionId = null;
 }
 
 function openDeckModal(deckId) {
@@ -1486,9 +2084,28 @@ function openDeckModal(deckId) {
   appState.confirmResetPending = false;
   appState.confirmDeletePending = false;
 
-  dom.deckModalTitle.textContent = deck.name;
+  const displayName = getDeckDisplayName(deck);
+  const currentSecId = getDeckSectionId(deckId);
+
+  dom.deckModalTitle.textContent = 'Edit Deck';
   dom.deckModalMeta.textContent = `${deck.cardCount} cards · Source: ${deck.sourceFile}`;
+  dom.inputDeckName.value = displayName;
   dom.deckGlobalLimitRef.textContent = String(appState.settings.dailyNewLimit ?? 50);
+
+  // Populate assignable sections (Bangla, English, GK, Math, + custom — strictly excluding Recent Activity)
+  dom.selectDeckSection.textContent = '';
+  const unassignedOpt = document.createElement('option');
+  unassignedOpt.value = '';
+  unassignedOpt.textContent = 'Unassigned (Recent Activity only)';
+  dom.selectDeckSection.appendChild(unassignedOpt);
+
+  for (const sec of appState.settings.sections) {
+    const opt = document.createElement('option');
+    opt.value = sec.id;
+    opt.textContent = sec.name;
+    dom.selectDeckSection.appendChild(opt);
+  }
+  dom.selectDeckSection.value = currentSecId;
 
   const override = appState.settings.perDeckLimits?.[deckId];
   dom.inputDeckNewLimit.value =
@@ -1507,9 +2124,121 @@ function closeDeckModal() {
   appState.confirmDeletePending = false;
 }
 
+function renderSectionManageList() {
+  dom.sectionManageList.textContent = '';
+
+  for (const sec of appState.settings.sections) {
+    const assignedCount = appState.decks.filter((d) => getDeckSectionId(d.id) === sec.id).length;
+
+    const row = document.createElement('div');
+    row.className = 'section-manage-row';
+
+    const left = document.createElement('div');
+    const nameEl = document.createElement('div');
+    nameEl.className = 'section-manage-name';
+    nameEl.textContent = sec.name;
+    const metaEl = document.createElement('div');
+    metaEl.className = 'section-manage-meta';
+    metaEl.textContent = `${assignedCount} ${assignedCount === 1 ? 'deck' : 'decks'}${sec.builtin ? ' · Built-in' : ''}`;
+    left.appendChild(nameEl);
+    left.appendChild(metaEl);
+
+    row.appendChild(left);
+
+    if (!sec.builtin) {
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'btn-danger-ghost';
+      delBtn.textContent = appState.confirmDeleteSectionId === sec.id ? 'Confirm Remove' : 'Remove';
+      delBtn.addEventListener('click', async () => {
+        if (appState.confirmDeleteSectionId !== sec.id) {
+          appState.confirmDeleteSectionId = sec.id;
+          renderSectionManageList();
+          return;
+        }
+        await removeCustomSection(sec.id);
+      });
+      row.appendChild(delBtn);
+    }
+
+    dom.sectionManageList.appendChild(row);
+  }
+}
+
+async function addCustomSection(rawName) {
+  const name = String(rawName || '').trim().replace(/\s+/g, ' ');
+  if (!name) {
+    showSectionFeedback('Enter a section name.', 'error');
+    return;
+  }
+  if (RESERVED_SECTION_NAMES.has(name.toLowerCase())) {
+    showSectionFeedback(`"${name}" is a reserved view name. Choose a different section name.`, 'error');
+    return;
+  }
+  const duplicate = appState.settings.sections.some(
+    (s) => s.name.toLowerCase() === name.toLowerCase()
+  );
+  if (duplicate) {
+    showSectionFeedback(`Section "${name}" already exists.`, 'error');
+    return;
+  }
+
+  const baseSlug =
+    name
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 28) || 'section';
+  let id = `sec-${baseSlug}`;
+  let counter = 2;
+  while (appState.settings.sections.some((s) => s.id === id)) {
+    id = `sec-${baseSlug}-${counter}`;
+    counter += 1;
+  }
+
+  appState.settings.sections.push({ id, name, builtin: false });
+  await persistSettings();
+  dom.inputNewSectionName.value = '';
+  showSectionFeedback(`Added "${name}" to the top bar.`, 'success');
+  renderSectionNav();
+  renderSectionManageList();
+  showToast(`Created section "${name}"`, 'success');
+}
+
+async function removeCustomSection(sectionId) {
+  const sec = appState.settings.sections.find((s) => s.id === sectionId && !s.builtin);
+  if (!sec) return;
+
+  appState.settings.sections = appState.settings.sections.filter((s) => s.id !== sectionId);
+  for (const [dId, meta] of Object.entries(appState.settings.deckMeta || {})) {
+    if (meta && meta.sectionId === sectionId) {
+      appState.settings.deckMeta[dId] = { ...meta, sectionId: '' };
+    }
+  }
+
+  appState.confirmDeleteSectionId = null;
+  if (appState.activeSection === sectionId) {
+    appState.activeSection = 'recent-activity';
+  }
+
+  await persistSettings();
+  renderSectionNav();
+  renderSectionManageList();
+  if (appState.view === 'home') renderHome();
+  showToast(`Removed section "${sec.name}"`);
+}
+
+function showSectionFeedback(message, tone = 'neutral') {
+  dom.sectionFormFeedback.textContent = message;
+  dom.sectionFormFeedback.classList.remove('hidden', 'is-success', 'is-error');
+  if (tone === 'success') dom.sectionFormFeedback.classList.add('is-success');
+  if (tone === 'error') dom.sectionFormFeedback.classList.add('is-error');
+}
+
 async function persistSettings() {
   appState.settings.updatedAt = new Date().toISOString();
   await db.setMeta('settings', appState.settings);
+  renderSectionNav();
   if (appState.view === 'home') {
     renderHome();
   }
@@ -1522,7 +2251,7 @@ async function persistSettings() {
 function bindEvents() {
   // Topbar navigation & theme
   dom.btnBrandHome.addEventListener('click', () => {
-    if (appState.view === 'study') exitStudySession();
+    selectSection('recent-activity');
   });
 
   dom.btnSyncHeader.addEventListener('click', () => {
@@ -1584,10 +2313,24 @@ function bindEvents() {
   });
 
   // Home Empty & Aside Actions
+  dom.btnEmptyViewAll.addEventListener('click', () => selectSection('recent-activity'));
+
   dom.btnEmptyStarter.addEventListener('click', async () => {
     await seedStarterDeck();
     renderHome();
     showToast('Starter deck loaded', 'success');
+  });
+
+  // Activity Timeframe Controls (7 / 14 / 30 Days)
+  document.querySelectorAll('button[data-activity-range]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const range = Number(btn.getAttribute('data-activity-range'));
+      if ([7, 14, 30].includes(range)) {
+        appState.activityRange = range;
+        appState.selectedChartDay = null;
+        renderActivityView();
+      }
+    });
   });
 
   dom.btnAsideConnect.addEventListener('click', openSettingsModal);
@@ -1752,15 +2495,36 @@ function bindEvents() {
   dom.btnSaveDeckOptions.addEventListener('click', async () => {
     const deckId = appState.activeDeckModalId;
     if (!deckId) return;
+    const deck = appState.decks.find((d) => d.id === deckId);
+    if (!deck) return;
+
+    const newName = dom.inputDeckName.value.trim() || getDeckDisplayName(deck);
+    const selectedSection = dom.selectDeckSection.value || '';
+    const safeSection =
+      selectedSection && appState.settings.sections.some((s) => s.id === selectedSection)
+        ? selectedSection
+        : '';
+
+    // Persist renamed deck locally in IndexedDB and in synced deckMeta
+    deck.name = newName;
+    await db.put('decks', deck);
+    appState.settings.deckMeta[deckId] = {
+      name: newName,
+      sectionId: safeSection,
+    };
+
     const raw = dom.inputDeckNewLimit.value.trim();
     if (raw === '') {
       delete appState.settings.perDeckLimits[deckId];
     } else {
       appState.settings.perDeckLimits[deckId] = Math.max(0, Math.min(999, Math.floor(Number(raw) || 0)));
     }
+
+    appState.decks.sort((a, b) => getDeckDisplayName(a).localeCompare(getDeckDisplayName(b)));
     await persistSettings();
     closeDeckModal();
-    showToast('Saved deck daily limit', 'success');
+    const secLabel = safeSection ? ` · ${getSectionName(safeSection)}` : '';
+    showToast(`Saved "${newName}"${secLabel}`, 'success');
   });
 
   dom.btnResetDeckProgress.addEventListener('click', async () => {
@@ -1793,11 +2557,18 @@ function bindEvents() {
 
     await db.deleteDeckCascade(deckId);
     delete appState.settings.perDeckLimits[deckId];
+    delete appState.settings.deckMeta[deckId];
     await persistSettings();
     await loadStateFromDB();
     closeDeckModal();
     renderHome();
     showToast('Deck removed from local cache');
+  });
+
+  // Manage / Add Sections (inside Settings Modal)
+  dom.formAddSection.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    await addCustomSection(dom.inputNewSectionName.value);
   });
 
   // Online / Offline listeners
@@ -1825,7 +2596,7 @@ function bindEvents() {
 
     // Ignore shortcuts when typing in inputs or when a modal is open
     const activeTag = document.activeElement?.tagName;
-    if (activeTag === 'INPUT' || activeTag === 'TEXTAREA') return;
+    if (activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT') return;
     if (
       !dom.modalSettings.classList.contains('hidden') ||
       !dom.modalDeck.classList.contains('hidden')
