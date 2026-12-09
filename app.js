@@ -34,6 +34,15 @@ import {
   computeQuizPoolSummary,
   generateMcqQuiz,
 } from './quiz-engine.js';
+import {
+  DEFAULT_REMINDER_SETTINGS,
+  normalizeReminderSettings,
+  getSlotKey,
+  getReminderWindow,
+  formatReminderDate,
+  formatSlotMinute,
+  buildReminderIcs,
+} from './reminders.js';
 
 // ============================================================================
 // 1. IndexedDB Offline Storage Wrapper
@@ -42,6 +51,7 @@ import {
 const DB_NAME = 'folio_anki_db';
 const DB_VERSION = 2;
 const SYNC_POLICY_STORAGE_KEY = 'folio_sync_policy';
+const REMINDER_LAST_SLOT_KEY = 'folio_last_reminder_slot';
 
 class FolioDB {
   constructor() {
@@ -229,12 +239,14 @@ const appState = {
   isStandalonePWA: false,
   isIOSDevice: false,
   debouncedSyncTimer: null,
+  reminderTimer: null,
   settings: {
     dailyNewLimit: 50,
     perDeckLimits: {},
     sections: DEFAULT_SECTIONS.map((s) => ({ ...s })),
     deckMeta: {}, // { [deckId]: { name?: string, sectionId?: string } }
     flaggedCards: {}, // { [cardId]: { flagged: boolean, updatedAt: string } }
+    reminders: { ...DEFAULT_REMINDER_SETTINGS },
     swipeEnabled: true,
     autoPlayAudio: true,
     updatedAt: new Date(0).toISOString(),
@@ -316,6 +328,11 @@ const dom = {
   btnOpenSettings: document.getElementById('btn-open-settings'),
   offlineBanner: document.getElementById('offline-banner'),
   offlineBannerText: document.getElementById('offline-banner-text'),
+  reminderBanner: document.getElementById('reminder-banner'),
+  reminderBannerText: document.getElementById('reminder-banner-text'),
+  btnReminderBannerStudy: document.getElementById('btn-reminder-banner-study'),
+  btnReminderBannerQuiz: document.getElementById('btn-reminder-banner-quiz'),
+  btnReminderBannerDismiss: document.getElementById('btn-reminder-banner-dismiss'),
 
   // Home
   decksHeading: document.getElementById('decks-heading'),
@@ -460,6 +477,16 @@ const dom = {
   inputGlobalNewLimit: document.getElementById('input-global-new-limit'),
   toggleSwipe: document.getElementById('toggle-swipe'),
   toggleAutoplay: document.getElementById('toggle-autoplay'),
+  reminderPermissionLabel: document.getElementById('reminder-permission-label'),
+  toggleReminders: document.getElementById('toggle-reminders'),
+  inputReminderTime: document.getElementById('input-reminder-time'),
+  selectReminderInterval: document.getElementById('select-reminder-interval'),
+  toggleReminderQuiet: document.getElementById('toggle-reminder-quiet'),
+  toggleReminderSkipDone: document.getElementById('toggle-reminder-skip-done'),
+  reminderStatusBox: document.getElementById('reminder-status-box'),
+  btnReminderPermission: document.getElementById('btn-reminder-permission'),
+  btnTestReminder: document.getElementById('btn-test-reminder'),
+  btnExportReminderIcs: document.getElementById('btn-export-reminder-ics'),
   btnThemeDark: document.getElementById('btn-theme-dark'),
   btnThemeLight: document.getElementById('btn-theme-light'),
   btnExportProgress: document.getElementById('btn-export-progress'),
@@ -667,7 +694,47 @@ async function handleInstallClick({ fromSettings = false } = {}) {
   dom.installGuideBox.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 }
 
+async function recoverFromStaleShellIfNeeded() {
+  // If an older Service Worker served a stale cached index.html alongside newer app.js,
+  // clear old shell caches and reload once so the DOM matches the current app shell cleanly.
+  const isDomStale = !dom.toggleReminders || !dom.btnOpenSearch || !dom.reminderBanner;
+  if (!isDomStale) {
+    try {
+      sessionStorage.removeItem('folio_shell_recovered');
+    } catch (_) {}
+    return false;
+  }
+
+  let alreadyTried = false;
+  try {
+    alreadyTried = sessionStorage.getItem('folio_shell_recovered') === '1';
+  } catch (_) {}
+  if (alreadyTried) return false;
+
+  try {
+    sessionStorage.setItem('folio_shell_recovered', '1');
+  } catch (_) {}
+
+  try {
+    if ('caches' in window) {
+      const keys = await caches.keys();
+      await Promise.all(
+        keys.filter((k) => k.startsWith('folio-shell-')).map((k) => caches.delete(k))
+      );
+    }
+    if ('serviceWorker' in navigator) {
+      const regs = await navigator.serviceWorker.getRegistrations();
+      await Promise.all(regs.map((r) => r.update().catch(() => null)));
+    }
+  } catch (_) {}
+
+  window.location.reload();
+  return true;
+}
+
 async function init() {
+  if (await recoverFromStaleShellIfNeeded()) return;
+
   applyTheme(appState.theme, false);
   setupPWA();
   bindEvents();
@@ -685,6 +752,7 @@ async function init() {
   refreshSyncIndicators();
   renderSectionNav();
   renderHome();
+  scheduleStudyReminders({ checkCatchUp: true });
 
   // Smart startup sync: Full on Wi-Fi, lightweight ETag-checked progress-only on Cellular
   if (isGitHubConfigured(appState.githubConfig) && shouldAllowProgressSync({ manual: false })) {
@@ -765,11 +833,13 @@ async function loadStateFromDB() {
       sections: ensureSections(savedSettings.sections),
       deckMeta: savedSettings.deckMeta || {},
       flaggedCards: savedSettings.flaggedCards || {},
+      reminders: normalizeReminderSettings(savedSettings.reminders),
     };
   } else {
     appState.settings.sections = ensureSections(appState.settings.sections);
     appState.settings.deckMeta = appState.settings.deckMeta || {};
     appState.settings.flaggedCards = appState.settings.flaggedCards || {};
+    appState.settings.reminders = normalizeReminderSettings(appState.settings.reminders);
   }
 
   appState.decks = decks.sort((a, b) => getDeckDisplayName(a).localeCompare(getDeckDisplayName(b)));
@@ -3314,6 +3384,7 @@ async function syncWithGitHub({
     setSyncStatus('synced');
     renderSectionNav();
     refreshQuickRevisionAside();
+    scheduleStudyReminders({ checkCatchUp: false });
     if (appState.view === 'home') {
       renderHome();
     } else if (appState.view === 'quiz' && !appState.quiz.active && !appState.quiz.finished) {
@@ -3519,6 +3590,7 @@ function openSettingsModal() {
   dom.inputGlobalNewLimit.value = String(appState.settings.dailyNewLimit ?? 50);
   dom.toggleSwipe.setAttribute('aria-checked', String(Boolean(appState.settings.swipeEnabled)));
   dom.toggleAutoplay.setAttribute('aria-checked', String(Boolean(appState.settings.autoPlayAudio)));
+  refreshReminderUI();
 
   appState.confirmDeleteSectionId = null;
   dom.inputNewSectionName.value = '';
@@ -3698,11 +3770,250 @@ async function persistSettings() {
   await markProgressDirty({ scheduleBatch: true });
   renderSectionNav();
   refreshQuickRevisionAside();
+  scheduleStudyReminders({ checkCatchUp: false });
   if (appState.view === 'home') {
     renderHome();
   } else if (appState.view === 'quiz' && !appState.quiz.active && !appState.quiz.finished) {
     renderQuizView();
   }
+}
+
+// ============================================================================
+// 10B. Local Study Reminders & Notifications (7:00 PM + Every 3 Hours)
+// ============================================================================
+
+function getNotificationPermissionState() {
+  if (typeof window === 'undefined' || !('Notification' in window)) {
+    return 'unsupported';
+  }
+  return Notification.permission;
+}
+
+function getDueSummaryForReminder() {
+  let totalDue = 0;
+  let firstDueDeckId = null;
+  for (const deck of appState.decks) {
+    const q = buildDeckQueue(deck.id);
+    if (q.counts.totalDue > 0) {
+      totalDue += q.counts.totalDue;
+      if (!firstDueDeckId) firstDueDeckId = deck.id;
+    }
+  }
+  const studiedToday = Number(appState.dailyReviews[getTodayKey()] || 0);
+  const streak = calculateDailyStreak();
+  return { totalDue, firstDueDeckId, studiedToday, streak };
+}
+
+function refreshReminderUI() {
+  const cfg = normalizeReminderSettings(appState.settings.reminders);
+  appState.settings.reminders = cfg;
+
+  if (!dom.toggleReminders || !dom.reminderStatusBox) return;
+
+  dom.toggleReminders.setAttribute('aria-checked', String(cfg.enabled));
+  if (dom.inputReminderTime) dom.inputReminderTime.value = cfg.startTime;
+  if (dom.selectReminderInterval) dom.selectReminderInterval.value = String(cfg.intervalHours);
+  dom.toggleReminderQuiet?.setAttribute('aria-checked', String(cfg.quietHours));
+  dom.toggleReminderSkipDone?.setAttribute('aria-checked', String(cfg.skipIfAllDone));
+
+  const perm = getNotificationPermissionState();
+  const showPermBtn = cfg.enabled && perm === 'default';
+  dom.btnReminderPermission?.classList.toggle('hidden', !showPermBtn);
+
+  dom.reminderStatusBox.classList.remove('is-success', 'is-error');
+
+  if (!cfg.enabled) {
+    if (dom.reminderPermissionLabel) dom.reminderPermissionLabel.textContent = 'Off';
+    dom.reminderStatusBox.textContent =
+      'Reminders are off. Turn them on to get daily 7:00 PM government exam review prompts repeating every 3 hours.';
+    return;
+  }
+
+  const now = new Date();
+  const { next, slots } = getReminderWindow(cfg, now);
+  const nextLabel = formatReminderDate(next, now);
+  const slotLabels = slots.map(formatSlotMinute).join(', ');
+  const intervalDesc =
+    cfg.intervalHours > 0 ? `every ${cfg.intervalHours} hours` : 'once daily';
+
+  if (perm === 'granted') {
+    if (dom.reminderPermissionLabel) dom.reminderPermissionLabel.textContent = 'Notifications allowed';
+    dom.reminderStatusBox.classList.add('is-success');
+    dom.reminderStatusBox.textContent = `Next reminder: ${nextLabel} (${intervalDesc}). Daily schedule: ${slotLabels}.`;
+  } else if (perm === 'denied') {
+    if (dom.reminderPermissionLabel) dom.reminderPermissionLabel.textContent = 'In-app only (blocked)';
+    dom.reminderStatusBox.classList.add('is-error');
+    dom.reminderStatusBox.textContent = `System notifications are blocked in browser settings — in-app banners will still appear (${nextLabel}), or tap "Add to Phone Calendar (.ics)" for guaranteed Android alarms.`;
+  } else if (perm === 'default') {
+    if (dom.reminderPermissionLabel) dom.reminderPermissionLabel.textContent = 'Permission needed';
+    dom.reminderStatusBox.textContent = `Next reminder: ${nextLabel} (${intervalDesc}). Tap "Allow Notifications" below for phone/desktop alerts, or export to Calendar (.ics).`;
+  } else {
+    if (dom.reminderPermissionLabel) dom.reminderPermissionLabel.textContent = 'In-app banners';
+    dom.reminderStatusBox.textContent = `Next in-app reminder: ${nextLabel} (${intervalDesc}). Tap "Add to Phone Calendar (.ics)" for device alarms on this browser.`;
+  }
+}
+
+function clearReminderTimer() {
+  if (appState.reminderTimer) {
+    clearTimeout(appState.reminderTimer);
+    appState.reminderTimer = null;
+  }
+}
+
+function getLastFiredReminderSlot() {
+  try {
+    return localStorage.getItem(REMINDER_LAST_SLOT_KEY) || '';
+  } catch (_) {
+    return '';
+  }
+}
+
+function setLastFiredReminderSlot(slotKey) {
+  try {
+    localStorage.setItem(REMINDER_LAST_SLOT_KEY, slotKey);
+  } catch (_) {}
+}
+
+function scheduleStudyReminders({ checkCatchUp = false } = {}) {
+  clearReminderTimer();
+  const cfg = normalizeReminderSettings(appState.settings.reminders);
+  appState.settings.reminders = cfg;
+  refreshReminderUI();
+
+  if (!cfg.enabled) return;
+
+  const now = new Date();
+  const { previous, next } = getReminderWindow(cfg, now);
+
+  // Catch up if a scheduled slot passed within the last 30 minutes while the phone slept or tab was closed
+  if (checkCatchUp && previous) {
+    const ageMs = now.getTime() - previous.getTime();
+    const prevKey = getSlotKey(previous);
+    if (ageMs >= 0 && ageMs <= 30 * 60 * 1000 && getLastFiredReminderSlot() !== prevKey) {
+      triggerStudyReminder({ isTest: false, slotKey: prevKey });
+    }
+  }
+
+  if (!next) return;
+  const remainingMs = Math.max(1000, next.getTime() - Date.now() + 500);
+  // Cap single timeout to 15 minutes so mobile/browser timer sleep drift is corrected automatically
+  const delayMs = Math.min(remainingMs, 15 * 60 * 1000);
+
+  appState.reminderTimer = setTimeout(() => {
+    appState.reminderTimer = null;
+    scheduleStudyReminders({ checkCatchUp: true });
+  }, delayMs);
+}
+
+async function triggerStudyReminder({ isTest = false, slotKey = null } = {}) {
+  const cfg = normalizeReminderSettings(appState.settings.reminders);
+  const { totalDue, studiedToday, streak } = getDueSummaryForReminder();
+
+  if (!isTest) {
+    if (slotKey) {
+      if (getLastFiredReminderSlot() === slotKey) return;
+      setLastFiredReminderSlot(slotKey);
+    }
+    if (cfg.skipIfAllDone && totalDue === 0 && studiedToday > 0) {
+      return;
+    }
+  }
+
+  const title = isTest
+    ? 'Folio · Test Study Reminder'
+    : 'Folio · Daily Government Job Review';
+
+  let body = '';
+  if (totalDue > 0) {
+    const streakText = streak > 0 ? ` Keep your ${streak}-day streak alive!` : ' Open Folio to review Bangla, English, GK & Math.';
+    body = `${totalDue} ${totalDue === 1 ? 'card is' : 'cards are'} due for review today.${streakText}`;
+  } else {
+    body = 'All due cards are clear — try a 10-question Full Review MCQ quiz to lock in your memory!';
+  }
+
+  // Show in-app reminder banner unless already studying/quizzing (always show for manual test)
+  if ((isTest || appState.view === 'home') && dom.reminderBanner && dom.reminderBannerText) {
+    dom.reminderBannerText.textContent = body;
+    dom.reminderBanner.classList.remove('hidden');
+  }
+
+  // Dispatch OS/Android PWA notification if permission is granted
+  const perm = getNotificationPermissionState();
+  if (perm === 'granted') {
+    const options = {
+      body,
+      icon: './icons/pwa-192x192.png',
+      badge: './icons/pwa-192x192.png',
+      tag: isTest ? 'folio-study-reminder-test' : 'folio-study-reminder',
+      renotify: true,
+      data: { url: './' },
+    };
+
+    try {
+      if ('serviceWorker' in navigator) {
+        const reg = await navigator.serviceWorker.ready;
+        if (reg && typeof reg.showNotification === 'function') {
+          await reg.showNotification(title, options);
+          return;
+        }
+      }
+      // Desktop fallback when service worker is not active
+      const notif = new Notification(title, options);
+      notif.onclick = () => {
+        window.focus();
+        notif.close();
+      };
+    } catch (_) {
+      // Fallback already visible via in-app banner
+    }
+  }
+}
+
+async function requestReminderPermission() {
+  const perm = getNotificationPermissionState();
+  if (perm === 'unsupported') {
+    showToast('This browser uses in-app banners. Export .ics for phone calendar alarms.');
+    refreshReminderUI();
+    return perm;
+  }
+  if (perm === 'granted') {
+    refreshReminderUI();
+    return 'granted';
+  }
+  if (perm === 'denied') {
+    showToast('Notifications are blocked in your browser site settings.', 'error');
+    refreshReminderUI();
+    return 'denied';
+  }
+
+  try {
+    const result = await Notification.requestPermission();
+    refreshReminderUI();
+    if (result === 'granted') {
+      showToast('Study notifications enabled!', 'success');
+    } else if (result === 'denied') {
+      showToast('Notifications blocked — in-app reminders and .ics calendar export still work.', 'error');
+    }
+    return result;
+  } catch (_) {
+    refreshReminderUI();
+    return getNotificationPermissionState();
+  }
+}
+
+function downloadReminderIcs() {
+  const cfg = normalizeReminderSettings(appState.settings.reminders);
+  const icsContent = buildReminderIcs(cfg, new Date());
+  const blob = new Blob([icsContent], { type: 'text/calendar;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'folio-study-reminders.ics';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  showToast('Downloaded calendar reminders (.ics) — open it to add to your phone calendar', 'success');
 }
 
 // ============================================================================
@@ -4076,6 +4387,97 @@ function bindEvents() {
     await persistSettings();
   });
 
+  // Study Reminders Controls (Settings Modal + In-App Reminder Banner)
+  dom.toggleReminders?.addEventListener('click', async () => {
+    const cfg = normalizeReminderSettings(appState.settings.reminders);
+    const nextEnabled = !cfg.enabled;
+    appState.settings.reminders = { ...cfg, enabled: nextEnabled };
+    if (nextEnabled && getNotificationPermissionState() === 'default') {
+      await requestReminderPermission();
+    }
+    await persistSettings();
+    if (nextEnabled) {
+      const { next } = getReminderWindow(appState.settings.reminders, new Date());
+      showToast(`Study reminders active — next at ${formatReminderDate(next)}`, 'success');
+    } else {
+      dom.reminderBanner?.classList.add('hidden');
+      showToast('Study reminders paused');
+    }
+  });
+
+  dom.inputReminderTime?.addEventListener('change', async () => {
+    const cfg = normalizeReminderSettings(appState.settings.reminders);
+    appState.settings.reminders = normalizeReminderSettings({
+      ...cfg,
+      startTime: dom.inputReminderTime.value || '19:00',
+    });
+    await persistSettings();
+    showToast(`Daily reminder start time set to ${formatSlotMinute(Number(appState.settings.reminders.startTime.slice(0, 2)) * 60 + Number(appState.settings.reminders.startTime.slice(3, 5)))}`);
+  });
+
+  dom.selectReminderInterval?.addEventListener('change', async () => {
+    const cfg = normalizeReminderSettings(appState.settings.reminders);
+    const val = Number(dom.selectReminderInterval.value);
+    appState.settings.reminders = normalizeReminderSettings({
+      ...cfg,
+      intervalHours: Number.isFinite(val) ? val : 3,
+    });
+    await persistSettings();
+    showToast(
+      appState.settings.reminders.intervalHours > 0
+        ? `Reminders will repeat every ${appState.settings.reminders.intervalHours} hours`
+        : 'Reminders set to once daily'
+    );
+  });
+
+  dom.toggleReminderQuiet?.addEventListener('click', async () => {
+    const cfg = normalizeReminderSettings(appState.settings.reminders);
+    appState.settings.reminders = { ...cfg, quietHours: !cfg.quietHours };
+    await persistSettings();
+  });
+
+  dom.toggleReminderSkipDone?.addEventListener('click', async () => {
+    const cfg = normalizeReminderSettings(appState.settings.reminders);
+    appState.settings.reminders = { ...cfg, skipIfAllDone: !cfg.skipIfAllDone };
+    await persistSettings();
+  });
+
+  dom.btnReminderPermission?.addEventListener('click', async () => {
+    await requestReminderPermission();
+    scheduleStudyReminders({ checkCatchUp: false });
+  });
+
+  dom.btnTestReminder?.addEventListener('click', async () => {
+    if (getNotificationPermissionState() === 'default') {
+      await requestReminderPermission();
+    }
+    await triggerStudyReminder({ isTest: true });
+    showToast('Sent test study reminder', 'success');
+  });
+
+  dom.btnExportReminderIcs?.addEventListener('click', downloadReminderIcs);
+
+  dom.btnReminderBannerDismiss?.addEventListener('click', () => {
+    dom.reminderBanner?.classList.add('hidden');
+  });
+
+  dom.btnReminderBannerStudy?.addEventListener('click', () => {
+    dom.reminderBanner?.classList.add('hidden');
+    const { firstDueDeckId } = getDueSummaryForReminder();
+    if (firstDueDeckId) {
+      startStudySession(firstDueDeckId);
+    } else if (appState.decks.length > 0) {
+      startStudySession(appState.decks[0].id);
+    } else {
+      selectSection('recent-activity');
+    }
+  });
+
+  dom.btnReminderBannerQuiz?.addEventListener('click', () => {
+    dom.reminderBanner?.classList.add('hidden');
+    selectSection('quiz', { quizScope: 'full-review' });
+  });
+
   dom.btnThemeDark.addEventListener('click', () => applyTheme('dark', true));
   dom.btnThemeLight.addEventListener('click', () => applyTheme('light', true));
 
@@ -4206,6 +4608,10 @@ function bindEvents() {
   }
 
   document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      scheduleStudyReminders({ checkCatchUp: true });
+    }
+
     if (!isGitHubConfigured(appState.githubConfig)) return;
     if (!shouldAllowProgressSync({ manual: false })) return;
 
@@ -4227,6 +4633,10 @@ function bindEvents() {
         manual: false,
       });
     }
+  });
+
+  window.addEventListener('focus', () => {
+    scheduleStudyReminders({ checkCatchUp: true });
   });
 
   // Global Keyboard Shortcuts (PC-friendly Study, Quiz & Search Controls)

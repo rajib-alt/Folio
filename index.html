@@ -151,6 +151,22 @@
         <span id="offline-banner-text">Offline mode — studying from local cache. Progress will sync automatically when connected.</span>
       </div>
 
+      <!-- In-App Study Reminder Banner (visible when a scheduled reminder triggers) -->
+      <div id="reminder-banner" class="reminder-banner hidden" role="status" aria-live="polite">
+        <div class="reminder-banner-copy">
+          <svg class="icon-sm reminder-bell-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9" />
+            <path d="M10.3 21a1.94 1.94 0 0 0 3.4 0" />
+          </svg>
+          <span id="reminder-banner-text">Time for your government job flashcard review!</span>
+        </div>
+        <div class="reminder-banner-actions">
+          <button id="btn-reminder-banner-study" class="btn-primary reminder-banner-btn" type="button">Review Now</button>
+          <button id="btn-reminder-banner-quiz" class="btn-secondary reminder-banner-btn" type="button">Quick Quiz</button>
+          <button id="btn-reminder-banner-dismiss" class="action-ghost reminder-banner-dismiss" type="button" aria-label="Dismiss reminder">Dismiss</button>
+        </div>
+      </div>
+
       <!-- HOME / LANDING VIEW (Recent Activity + All Decks, or Subject Section) -->
       <main id="view-home" class="view view-home" aria-label="Recent Activity and Deck Library">
         <!-- RECENT ACTIVITY TOP OVERVIEW (visible on Recent Activity landing page) -->
@@ -822,6 +838,100 @@
               >
                 <span class="switch-thumb"></span>
               </button>
+            </div>
+          </section>
+
+          <hr class="modal-divider" />
+
+          <!-- Study Reminders (Local Notifications & Phone Calendar Export) -->
+          <section class="settings-section" aria-labelledby="settings-reminders-heading">
+            <div class="settings-section-head">
+              <h3 id="settings-reminders-heading" class="settings-heading">Study Reminders</h3>
+              <span id="reminder-permission-label" class="meta-line">Off</span>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <span class="setting-label">Daily review notifications</span>
+                <p class="setting-desc">Prompt for your government job flashcard review at 7:00 PM and every 3 hours.</p>
+              </div>
+              <button
+                id="toggle-reminders"
+                class="switch-btn"
+                type="button"
+                role="switch"
+                aria-checked="false"
+                aria-label="Enable daily study reminders"
+              >
+                <span class="switch-thumb"></span>
+              </button>
+            </div>
+
+            <div class="form-grid-2">
+              <label class="field">
+                <span class="field-label">Daily Start Time</span>
+                <input
+                  id="input-reminder-time"
+                  class="field-input mono-num"
+                  type="time"
+                  value="19:00"
+                />
+              </label>
+
+              <label class="field">
+                <span class="field-label">Repeat Interval</span>
+                <select id="select-reminder-interval" class="field-input field-select">
+                  <option value="3">Every 3 hours</option>
+                  <option value="2">Every 2 hours</option>
+                  <option value="4">Every 4 hours</option>
+                  <option value="6">Every 6 hours</option>
+                  <option value="0">Once daily only</option>
+                </select>
+              </label>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <span class="setting-label">Quiet hours (11:00 PM – 7:00 AM)</span>
+                <p class="setting-desc">Skip late-night repeats so your sleep is undisturbed.</p>
+              </div>
+              <button
+                id="toggle-reminder-quiet"
+                class="switch-btn"
+                type="button"
+                role="switch"
+                aria-checked="true"
+                aria-label="Toggle quiet hours"
+              >
+                <span class="switch-thumb"></span>
+              </button>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <span class="setting-label">Pause when caught up</span>
+                <p class="setting-desc">Stay quiet once you finish all due cards for today.</p>
+              </div>
+              <button
+                id="toggle-reminder-skip-done"
+                class="switch-btn"
+                type="button"
+                role="switch"
+                aria-checked="true"
+                aria-label="Pause reminders when caught up"
+              >
+                <span class="switch-thumb"></span>
+              </button>
+            </div>
+
+            <div id="reminder-status-box" class="inline-feedback" role="status">
+              Reminders are off. Turn them on to schedule daily 7:00 PM prompts repeating every 3 hours.
+            </div>
+
+            <div class="form-actions">
+              <button id="btn-reminder-permission" class="btn-primary hidden" type="button">Allow Notifications</button>
+              <button id="btn-test-reminder" class="btn-secondary" type="button">Send Test Notification</button>
+              <button id="btn-export-reminder-ics" class="btn-secondary" type="button">Add to Phone Calendar (.ics)</button>
             </div>
           </section>
 

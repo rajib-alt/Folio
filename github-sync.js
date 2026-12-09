@@ -468,6 +468,13 @@ export function mergeProgressPayloads(localData, remoteData) {
     }
   }
 
+  const mergedReminders =
+    primarySettings.reminders && typeof primarySettings.reminders === 'object'
+      ? { ...primarySettings.reminders }
+      : secondarySettings.reminders && typeof secondarySettings.reminders === 'object'
+        ? { ...secondarySettings.reminders }
+        : null;
+
   const mergedSettings = {
     dailyNewLimit: Number.isFinite(primarySettings.dailyNewLimit)
       ? primarySettings.dailyNewLimit
@@ -479,6 +486,7 @@ export function mergeProgressPayloads(localData, remoteData) {
     ...(mergedSections ? { sections: mergedSections } : {}),
     deckMeta: mergedDeckMeta,
     flaggedCards: mergedFlaggedCards,
+    ...(mergedReminders ? { reminders: mergedReminders } : {}),
     swipeEnabled:
       typeof primarySettings.swipeEnabled === 'boolean' ? primarySettings.swipeEnabled : true,
     autoPlayAudio:
@@ -539,6 +547,7 @@ function normalizePayload(raw) {
       dailyNewLimit: 50,
       perDeckLimits: {},
       deckMeta: {},
+      flaggedCards: {},
       swipeEnabled: true,
       autoPlayAudio: true,
       updatedAt: new Date(0).toISOString(),

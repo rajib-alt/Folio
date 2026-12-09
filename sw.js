@@ -5,7 +5,7 @@
  * without spending cellular data on static assets.
  */
 
-const SHELL_CACHE = 'folio-shell-v2';
+const SHELL_CACHE = 'folio-shell-v4';
 const RUNTIME_CACHE = 'folio-runtime-v1';
 
 const APP_SHELL_ASSETS = [
@@ -14,6 +14,7 @@ const APP_SHELL_ASSETS = [
   './styles.css',
   './app.js',
   './quiz-engine.js',
+  './reminders.js',
   './anki-parser.js',
   './github-sync.js',
   './fsrs.js',
@@ -66,14 +67,53 @@ self.addEventListener('message', (event) => {
   }
 });
 
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  const targetUrl = (event.notification.data && event.notification.data.url) || './';
+
+  event.waitUntil(
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clients) => {
+      for (const client of clients) {
+        if ('focus' in client) {
+          return client.focus();
+        }
+      }
+      if (self.clients.openWindow) {
+        return self.clients.openWindow(targetUrl);
+      }
+      return undefined;
+    })
+  );
+});
+
+function fetchWithTimeout(req, timeoutMs = 2500) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('SW network timeout')), timeoutMs);
+    fetch(req)
+      .then((resp) => {
+        clearTimeout(timer);
+        resolve(resp);
+      })
+      .catch((err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+  });
+}
+
 self.addEventListener('fetch', (event) => {
   const req = event.request;
   if (req.method !== 'GET') return;
 
   const url = new URL(req.url);
 
-  // Never cache GitHub API traffic in the Service Worker; IndexedDB + app sync handles it.
-  if (url.hostname === 'api.github.com' || url.hostname.endsWith('.githubusercontent.com')) {
+  // Never cache GitHub API traffic or dev server internal endpoints
+  if (
+    url.hostname === 'api.github.com' ||
+    url.hostname.endsWith('.githubusercontent.com') ||
+    url.pathname.startsWith('/@') ||
+    url.pathname.startsWith('/node_modules/')
+  ) {
     return;
   }
 
@@ -97,37 +137,47 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Same-origin navigation & app shell files -> CacheFirst with background refresh
-  // (Instant launch on mid-end phones and weak cellular connections!)
-  if (url.origin === self.location.origin) {
+  // Same-origin static icons -> CacheFirst
+  if (url.origin === self.location.origin && url.pathname.includes('/icons/')) {
     event.respondWith(
       caches.open(SHELL_CACHE).then(async (cache) => {
         const cached = await cache.match(req, { ignoreSearch: true });
-
-        const networkPromise = fetch(req)
-          .then((resp) => {
-            if (resp && resp.ok && resp.type === 'basic') {
-              cache.put(req, resp.clone()).catch(() => {});
-            }
-            return resp;
-          })
-          .catch(() => null);
-
-        if (cached) {
-          // Refresh silently in background without blocking startup
-          event.waitUntil(networkPromise);
-          return cached;
+        if (cached) return cached;
+        try {
+          const resp = await fetch(req);
+          if (resp && resp.ok && resp.type === 'basic') {
+            cache.put(req, resp.clone()).catch(() => {});
+          }
+          return resp;
+        } catch (_) {
+          return Response.error();
         }
+      })
+    );
+    return;
+  }
 
-        const networkResp = await networkPromise;
-        if (networkResp) return networkResp;
+  // Same-origin app shell (index.html, app.js, styles.css, modules) -> NetworkFirst with fast offline fallback
+  // Ensures HTML and JS are always in lockstep when online, while still launching offline on mobile!
+  if (url.origin === self.location.origin) {
+    event.respondWith(
+      caches.open(SHELL_CACHE).then(async (cache) => {
+        try {
+          const networkResp = await fetchWithTimeout(req, 2500);
+          if (networkResp && networkResp.ok && networkResp.type === 'basic') {
+            cache.put(req, networkResp.clone()).catch(() => {});
+          }
+          return networkResp;
+        } catch (_) {
+          const cached = await cache.match(req, { ignoreSearch: true });
+          if (cached) return cached;
 
-        // Offline navigation fallback to app shell index.html
-        if (req.mode === 'navigate') {
-          const fallback = await cache.match('./index.html');
-          if (fallback) return fallback;
+          if (req.mode === 'navigate') {
+            const fallback = await cache.match('./index.html');
+            if (fallback) return fallback;
+          }
+          return Response.error();
         }
-        return Response.error();
       })
     );
   }

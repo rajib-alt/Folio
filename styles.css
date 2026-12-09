@@ -2064,6 +2064,53 @@ kbd {
   font-size: 0.8rem;
 }
 
+/* --- IN-APP STUDY REMINDER BANNER --- */
+
+.reminder-banner {
+  width: 100%;
+  background: var(--accent-soft);
+  border-bottom: 1px solid var(--border-strong);
+  padding: 10px 20px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 10px 16px;
+  font-size: 0.86rem;
+  color: var(--fg);
+}
+
+.reminder-banner-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 500;
+}
+
+.reminder-bell-icon {
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.reminder-banner-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.reminder-banner-btn {
+  min-height: 36px;
+  padding: 5px 12px;
+  font-size: 0.8125rem;
+}
+
+.reminder-banner-dismiss {
+  min-height: 36px;
+  padding: 5px 10px;
+  font-size: 0.8125rem;
+}
+
 /* --- FLAG / BOOKMARK CONTROLS --- */
 
 .study-bar-right {
