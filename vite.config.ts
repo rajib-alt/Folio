@@ -25,6 +25,14 @@ export default defineConfig(() => {
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
           }
+          // Copy zero-build PWA assets (manifest, service worker, icons) into dist/
+          for (const rel of ['manifest.webmanifest', 'sw.js', 'icons']) {
+            const srcPath = path.resolve(__dirname, rel);
+            const destPath = path.resolve(distDir, rel);
+            if (fs.existsSync(distDir) && fs.existsSync(srcPath)) {
+              fs.cpSync(srcPath, destPath, {recursive: true, force: true});
+            }
+          }
         },
       },
     ],

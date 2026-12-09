@@ -25,13 +25,23 @@ import {
   mergeProgressPayloads,
   sanitizeApkgFilename,
 } from './github-sync.js';
+import {
+  extractCardTextPair,
+  isCardStudied,
+  buildLatestRatingMap,
+  isCardWeak,
+  buildSubjectBuckets,
+  computeQuizPoolSummary,
+  generateMcqQuiz,
+} from './quiz-engine.js';
 
 // ============================================================================
 // 1. IndexedDB Offline Storage Wrapper
 // ============================================================================
 
 const DB_NAME = 'folio_anki_db';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
+const SYNC_POLICY_STORAGE_KEY = 'folio_sync_policy';
 
 class FolioDB {
   constructor() {
@@ -65,6 +75,9 @@ class FolioDB {
         }
         if (!db.objectStoreNames.contains('meta')) {
           db.createObjectStore('meta', { keyPath: 'key' });
+        }
+        if (!db.objectStoreNames.contains('pendingUploads')) {
+          db.createObjectStore('pendingUploads', { keyPath: 'name' });
         }
       };
       req.onsuccess = () => {
@@ -180,37 +193,59 @@ const DEFAULT_SECTIONS = [
   { id: 'math', name: 'Math', builtin: true },
 ];
 
-const RESERVED_SECTION_NAMES = new Set(['all', 'all decks', 'recent activity', 'recent-activity', 'unassigned']);
+const RESERVED_SECTION_NAMES = new Set([
+  'all',
+  'all decks',
+  'recent activity',
+  'recent-activity',
+  'quiz',
+  'others',
+  'unassigned',
+]);
 
 const appState = {
-  view: 'home', // 'home' | 'study'
-  activeSection: 'recent-activity', // 'recent-activity' (landing page with All Decks + Activity graph) | sectionId
+  view: 'home', // 'home' | 'quiz' | 'study'
+  activeSection: 'recent-activity', // 'recent-activity' | sectionId | 'quiz'
   activityRange: 7, // 7 | 14 | 30
   selectedChartDay: null,
   theme: document.documentElement.getAttribute('data-theme') === 'light' ? 'light' : 'dark',
   decks: [],
+  allCards: [],
   cardsByDeck: new Map(),
   progressMap: new Map(), // cardId -> FSRS state
   reviewLogs: [],
   dailyNewCounts: {}, // { 'YYYY-MM-DD': { [deckId]: number } }
   dailyReviews: {}, // { 'YYYY-MM-DD': number }
   syncedRepoFiles: {}, // { [filename]: sha }
+  pendingUploadNames: [], // filenames queued in IndexedDB pendingUploads for Wi-Fi
+  hasUnsyncedProgress: false,
+  remoteProgressEtag: null,
+  deferredDecksOnCellular: false,
   lastSyncedAt: null,
+  lastSyncAttemptMs: 0,
   syncStatus: 'offline', // 'offline' | 'idle' | 'syncing' | 'synced' | 'error'
+  syncPolicy: loadSyncPolicy(), // 'auto' | 'wifi-only' | 'always-full'
+  deferredInstallPrompt: null,
+  isStandalonePWA: false,
+  isIOSDevice: false,
+  debouncedSyncTimer: null,
   settings: {
     dailyNewLimit: 50,
     perDeckLimits: {},
     sections: DEFAULT_SECTIONS.map((s) => ({ ...s })),
     deckMeta: {}, // { [deckId]: { name?: string, sectionId?: string } }
+    flaggedCards: {}, // { [cardId]: { flagged: boolean, updatedAt: string } }
     swipeEnabled: true,
     autoPlayAudio: true,
     updatedAt: new Date(0).toISOString(),
   },
   githubConfig: loadGitHubConfig(),
 
-  // Study Session state
+  // Study Session state (supports standard deck queue OR custom filtered Flagged/Weak queue)
   session: {
     deckId: null,
+    customTitle: null,
+    customQueue: null, // Card[] | null
     extraNewAllowance: 0,
     currentCard: null,
     revealed: false,
@@ -221,6 +256,31 @@ const appState = {
     activeBlobUrls: [],
     activeAudio: null,
     currentSideAudioUrls: [],
+  },
+
+  // Quiz Mode state
+  quiz: {
+    scope: 'full-review', // 'full-review' | sectionId | 'others'
+    pool: 'studied', // 'studied' | 'weak' | 'flagged' | 'all'
+    countPerSubject: 10, // 5 | 10 | 15 | 20 | 'all'
+    active: false,
+    finished: false,
+    questions: [],
+    index: 0,
+    answered: false,
+    correctCount: 0,
+    missed: [],
+    subjectStats: {},
+    startedAtMs: 0,
+    activeBlobUrls: [],
+  },
+
+  // Offline Card Search & Bookmark Browser state
+  search: {
+    query: '',
+    filter: 'all', // 'all' | 'flagged' | 'weak'
+    section: 'all',
+    matchedCards: [],
   },
 
   // Deck & Section modal state
@@ -239,22 +299,28 @@ const dom = {
   viewHome: document.getElementById('view-home'),
   homeActivityOverview: document.getElementById('home-activity-overview'),
   homeActivityDetails: document.getElementById('home-activity-details'),
+  viewQuiz: document.getElementById('view-quiz'),
   viewStudy: document.getElementById('view-study'),
 
-  // Topbar
+  // Topbar & Offline Banner
   btnBrandHome: document.getElementById('btn-brand-home'),
   sectionNavDesktop: document.getElementById('section-nav-desktop'),
   sectionNavMobile: document.getElementById('section-nav-mobile'),
+  btnInstallHeader: document.getElementById('btn-install-header'),
+  btnOpenSearch: document.getElementById('btn-open-search'),
   btnSyncHeader: document.getElementById('btn-sync-header'),
   syncStatusLabel: document.getElementById('sync-status-label'),
   btnThemeToggle: document.getElementById('btn-theme-toggle'),
   iconThemeSun: document.getElementById('icon-theme-sun'),
   iconThemeMoon: document.getElementById('icon-theme-moon'),
   btnOpenSettings: document.getElementById('btn-open-settings'),
+  offlineBanner: document.getElementById('offline-banner'),
+  offlineBannerText: document.getElementById('offline-banner-text'),
 
   // Home
   decksHeading: document.getElementById('decks-heading'),
   decksSummaryMeta: document.getElementById('decks-summary-meta'),
+  btnQuizSection: document.getElementById('btn-quiz-section'),
   apkgFileInput: document.getElementById('apkg-file-input'),
   btnUploadApkg: document.getElementById('btn-upload-apkg'),
   importProgressBar: document.getElementById('import-progress-bar'),
@@ -290,8 +356,58 @@ const dom = {
   statDailyQuota: document.getElementById('stat-daily-quota'),
   asideSyncState: document.getElementById('aside-sync-state'),
   asideRepoInfo: document.getElementById('aside-repo-info'),
+  asideNetworkHint: document.getElementById('aside-network-hint'),
   btnAsideConnect: document.getElementById('btn-aside-connect'),
   btnAsideSync: document.getElementById('btn-aside-sync'),
+  btnAsideSyncFull: document.getElementById('btn-aside-sync-full'),
+  asideInstallBlock: document.getElementById('aside-install-block'),
+  asideInstallNote: document.getElementById('aside-install-note'),
+  btnAsideInstall: document.getElementById('btn-aside-install'),
+  asideRevisionMeta: document.getElementById('aside-revision-meta'),
+  btnAsideFlagged: document.getElementById('btn-aside-flagged'),
+  btnAsideWeak: document.getElementById('btn-aside-weak'),
+  btnAsideSearch: document.getElementById('btn-aside-search'),
+
+  // Quiz Mode
+  quizHeaderBlock: document.getElementById('quiz-header-block'),
+  quizSubtitle: document.getElementById('quiz-subtitle'),
+  quizScopeTabs: document.getElementById('quiz-scope-tabs'),
+  quizSetup: document.getElementById('quiz-setup'),
+  quizCountLabel: document.getElementById('quiz-count-label'),
+  quizCountGroup: document.getElementById('quiz-count-group'),
+  quizSetupNote: document.getElementById('quiz-setup-note'),
+  btnStartQuiz: document.getElementById('btn-start-quiz'),
+  btnQuizStudyDrill: document.getElementById('btn-quiz-study-drill'),
+  btnQuizSwitchAll: document.getElementById('btn-quiz-switch-all'),
+  quizPoolHeading: document.getElementById('quiz-pool-heading'),
+  quizPoolList: document.getElementById('quiz-pool-list'),
+  quizStage: document.getElementById('quiz-stage'),
+  quizProgressFill: document.getElementById('quiz-progress-fill'),
+  btnQuizQuit: document.getElementById('btn-quiz-quit'),
+  quizCounter: document.getElementById('quiz-counter'),
+  quizQuestionSubject: document.getElementById('quiz-question-subject'),
+  quizLiveScore: document.getElementById('quiz-live-score'),
+  btnQuizFlag: document.getElementById('btn-quiz-flag'),
+  quizQuestionDeck: document.getElementById('quiz-question-deck'),
+  quizQuestionPrompt: document.getElementById('quiz-question-prompt'),
+  quizOptions: document.getElementById('quiz-options'),
+  quizFeedback: document.getElementById('quiz-feedback'),
+  quizFeedbackStatus: document.getElementById('quiz-feedback-status'),
+  quizFeedbackAnswer: document.getElementById('quiz-feedback-answer'),
+  btnQuizNext: document.getElementById('btn-quiz-next'),
+  quizNextLabel: document.getElementById('quiz-next-label'),
+  quizResults: document.getElementById('quiz-results'),
+  quizResultsSummary: document.getElementById('quiz-results-summary'),
+  quizFinalScore: document.getElementById('quiz-final-score'),
+  quizFinalPct: document.getElementById('quiz-final-pct'),
+  quizFinalTime: document.getElementById('quiz-final-time'),
+  btnQuizRetryMissed: document.getElementById('btn-quiz-retry-missed'),
+  btnQuizFlagMissed: document.getElementById('btn-quiz-flag-missed'),
+  btnQuizNew: document.getElementById('btn-quiz-new'),
+  quizSubjectScoresWrap: document.getElementById('quiz-subject-scores-wrap'),
+  quizSubjectScores: document.getElementById('quiz-subject-scores'),
+  quizMissedWrap: document.getElementById('quiz-missed-wrap'),
+  quizMissedList: document.getElementById('quiz-missed-list'),
 
   // Study
   studyProgressFill: document.getElementById('study-progress-fill'),
@@ -300,6 +416,7 @@ const dom = {
   countNew: document.getElementById('count-new'),
   countLearning: document.getElementById('count-learning'),
   countReview: document.getElementById('count-review'),
+  btnStudyFlag: document.getElementById('btn-study-flag'),
   btnStudyUndo: document.getElementById('btn-study-undo'),
   flashcard: document.getElementById('flashcard'),
   swipeLeft: document.getElementById('swipe-indicator-left'),
@@ -335,6 +452,11 @@ const dom = {
   btnGhSave: document.getElementById('btn-gh-save'),
   btnGhSyncNow: document.getElementById('btn-gh-sync-now'),
   btnGhDisconnect: document.getElementById('btn-gh-disconnect'),
+  selectSyncPolicy: document.getElementById('select-sync-policy'),
+  settingsNetworkSummary: document.getElementById('settings-network-summary'),
+  settingsInstallRow: document.getElementById('settings-install-row'),
+  btnSettingsInstall: document.getElementById('btn-settings-install'),
+  installGuideBox: document.getElementById('install-guide-box'),
   inputGlobalNewLimit: document.getElementById('input-global-new-limit'),
   toggleSwipe: document.getElementById('toggle-swipe'),
   toggleAutoplay: document.getElementById('toggle-autoplay'),
@@ -362,6 +484,16 @@ const dom = {
   sectionFormFeedback: document.getElementById('section-form-feedback'),
   sectionManageList: document.getElementById('section-manage-list'),
 
+  // Card Search & Bookmark Modal
+  modalSearch: document.getElementById('modal-search'),
+  btnCloseSearch: document.getElementById('btn-close-search'),
+  inputCardSearch: document.getElementById('input-card-search'),
+  selectSearchSection: document.getElementById('select-search-section'),
+  searchResultsCount: document.getElementById('search-results-count'),
+  btnSearchStudyFiltered: document.getElementById('btn-search-study-filtered'),
+  btnSearchQuizFiltered: document.getElementById('btn-search-quiz-filtered'),
+  searchResultsList: document.getElementById('search-results-list'),
+
   toastRegion: document.getElementById('toast-region'),
 };
 
@@ -369,8 +501,175 @@ const dom = {
 // 4. Bootstrapping & Data Hydration
 // ============================================================================
 
+function loadSyncPolicy() {
+  try {
+    const val = localStorage.getItem(SYNC_POLICY_STORAGE_KEY);
+    if (val === 'wifi-only' || val === 'always-full' || val === 'auto') return val;
+  } catch (_) {}
+  return 'auto';
+}
+
+function saveSyncPolicy(policy) {
+  const clean = policy === 'wifi-only' || policy === 'always-full' ? policy : 'auto';
+  appState.syncPolicy = clean;
+  try {
+    localStorage.setItem(SYNC_POLICY_STORAGE_KEY, clean);
+  } catch (_) {}
+  refreshSyncIndicators();
+}
+
+function getNetworkProfile() {
+  const nav = /** @type {any} */ (navigator);
+  const conn = nav.connection || nav.mozConnection || nav.webkitConnection || null;
+  const online = navigator.onLine && conn?.type !== 'none';
+
+  if (!online) {
+    return { online: false, tier: 'offline', label: 'Offline', saveData: false, effectiveType: 'none' };
+  }
+
+  const saveData = Boolean(conn?.saveData);
+  const rawType = typeof conn?.type === 'string' ? conn.type.toLowerCase() : '';
+  const effectiveType = typeof conn?.effectiveType === 'string' ? conn.effectiveType.toLowerCase() : '';
+
+  const isCellular =
+    saveData ||
+    rawType === 'cellular' ||
+    effectiveType === 'slow-2g' ||
+    effectiveType === '2g' ||
+    effectiveType === '3g';
+
+  if (isCellular) {
+    const detail = saveData ? 'Data Saver' : effectiveType ? effectiveType.toUpperCase() : 'Cellular';
+    return {
+      online: true,
+      tier: 'cellular',
+      label: `Cellular (${detail})`,
+      saveData,
+      effectiveType,
+    };
+  }
+
+  return {
+    online: true,
+    tier: 'wifi',
+    label: rawType === 'ethernet' ? 'Ethernet' : 'Wi-Fi / Broadband',
+    saveData: false,
+    effectiveType: effectiveType || '4g',
+  };
+}
+
+function shouldAllowProgressSync({ manual = false } = {}) {
+  const net = getNetworkProfile();
+  if (!net.online) return false;
+  if (manual) return true;
+  if (appState.syncPolicy === 'wifi-only' && net.tier !== 'wifi') return false;
+  return true;
+}
+
+function shouldTransferHeavyDecks({ forceHeavy = false } = {}) {
+  const net = getNetworkProfile();
+  if (!net.online) return false;
+  if (forceHeavy) return true;
+  if (appState.syncPolicy === 'always-full') return true;
+  return net.tier === 'wifi';
+}
+
+function setupPWA() {
+  // Detect standalone installed mode (Android TWA/PWA or iOS Home Screen)
+  const nav = /** @type {any} */ (navigator);
+  appState.isStandalonePWA =
+    window.matchMedia('(display-mode: standalone)').matches || nav.standalone === true;
+  appState.isIOSDevice = /iphone|ipad|ipod/i.test(navigator.userAgent || '');
+
+  window.addEventListener('beforeinstallprompt', (e) => {
+    e.preventDefault();
+    appState.deferredInstallPrompt = e;
+    refreshInstallUI();
+  });
+
+  window.addEventListener('appinstalled', () => {
+    appState.isStandalonePWA = true;
+    appState.deferredInstallPrompt = null;
+    refreshInstallUI();
+    showToast('Folio installed for offline study', 'success');
+  });
+
+  // Register zero-build offline Service Worker
+  if ('serviceWorker' in navigator) {
+    window.addEventListener('load', () => {
+      navigator.serviceWorker.register('./sw.js', { scope: './' }).catch(() => {
+        // Ignore registration error in restricted preview contexts
+      });
+    });
+  }
+
+  // Ask Android Chrome to keep IndexedDB persistent so offline decks are never auto-evicted
+  if (navigator.storage && typeof navigator.storage.persist === 'function') {
+    navigator.storage.persist().catch(() => {});
+  }
+
+  refreshInstallUI();
+}
+
+function refreshInstallUI() {
+  const installed = appState.isStandalonePWA;
+  const hasNativePrompt = Boolean(appState.deferredInstallPrompt);
+
+  // Header button only appears when native one-tap install is ready & not yet installed
+  dom.btnInstallHeader.classList.toggle('hidden', installed || !hasNativePrompt);
+
+  // Aside & Settings install controls auto-hide once installed as a standalone app
+  dom.asideInstallBlock.classList.toggle('hidden', installed);
+  dom.settingsInstallRow.classList.toggle('hidden', installed);
+
+  if (!installed) {
+    if (hasNativePrompt) {
+      dom.btnAsideInstall.textContent = 'Install App';
+      dom.btnSettingsInstall.textContent = 'Install App on Phone';
+    } else if (appState.isIOSDevice) {
+      dom.btnAsideInstall.textContent = 'Install on iPhone / iPad';
+      dom.btnSettingsInstall.textContent = 'How to Install on iOS';
+    } else {
+      dom.btnAsideInstall.textContent = 'Install on Android';
+      dom.btnSettingsInstall.textContent = 'Install App on Phone';
+    }
+  }
+}
+
+async function handleInstallClick({ fromSettings = false } = {}) {
+  if (appState.isStandalonePWA) return;
+
+  if (appState.deferredInstallPrompt) {
+    try {
+      await appState.deferredInstallPrompt.prompt();
+      const { outcome } = await appState.deferredInstallPrompt.userChoice;
+      if (outcome === 'accepted') {
+        appState.isStandalonePWA = true;
+        appState.deferredInstallPrompt = null;
+        refreshInstallUI();
+      }
+      return;
+    } catch (_) {
+      // Fall through to manual browser instructions
+    }
+  }
+
+  // Guided instructions for Android Chrome / Firefox / iOS Safari when prompt isn't available yet
+  const guideMsg = appState.isIOSDevice
+    ? 'In Safari: tap the Share button at the bottom, then choose "Add to Home Screen".'
+    : 'In Android Chrome: tap the ⋮ menu in the top-right corner, then tap "Install app" or "Add to Home screen".';
+
+  if (!fromSettings) {
+    openSettingsModal();
+  }
+  dom.installGuideBox.textContent = guideMsg;
+  dom.installGuideBox.classList.remove('hidden', 'is-error', 'is-success');
+  dom.installGuideBox.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+}
+
 async function init() {
   applyTheme(appState.theme, false);
+  setupPWA();
   bindEvents();
 
   await db.open();
@@ -387,9 +686,9 @@ async function init() {
   renderSectionNav();
   renderHome();
 
-  // Auto-load decks & merge progress from GitHub on startup if connected & online
-  if (isGitHubConfigured(appState.githubConfig) && navigator.onLine) {
-    syncWithGitHub({ silent: true, pullDecks: true });
+  // Smart startup sync: Full on Wi-Fi, lightweight ETag-checked progress-only on Cellular
+  if (isGitHubConfigured(appState.githubConfig) && shouldAllowProgressSync({ manual: false })) {
+    syncWithGitHub({ silent: true, pullDecks: true, manual: false });
   }
 }
 
@@ -430,18 +729,33 @@ function getSectionName(sectionId) {
 }
 
 async function loadStateFromDB() {
-  const [decks, allCards, progressRows, logs, savedSettings, dailyNew, dailyRev, syncedFiles, lastSync] =
-    await Promise.all([
-      db.getAll('decks'),
-      db.getAll('cards'),
-      db.getAll('progress'),
-      db.getAll('reviewLogs'),
-      db.getMeta('settings', null),
-      db.getMeta('dailyNewCounts', {}),
-      db.getMeta('dailyReviews', {}),
-      db.getMeta('syncedRepoFiles', {}),
-      db.getMeta('lastSyncedAt', null),
-    ]);
+  const [
+    decks,
+    allCards,
+    progressRows,
+    logs,
+    savedSettings,
+    dailyNew,
+    dailyRev,
+    syncedFiles,
+    lastSync,
+    hasUnsynced,
+    savedEtag,
+    pendingUploads,
+  ] = await Promise.all([
+    db.getAll('decks'),
+    db.getAll('cards'),
+    db.getAll('progress'),
+    db.getAll('reviewLogs'),
+    db.getMeta('settings', null),
+    db.getMeta('dailyNewCounts', {}),
+    db.getMeta('dailyReviews', {}),
+    db.getMeta('syncedRepoFiles', {}),
+    db.getMeta('lastSyncedAt', null),
+    db.getMeta('hasUnsyncedProgress', false),
+    db.getMeta('remoteProgressEtag', null),
+    db.getAll('pendingUploads').catch(() => []),
+  ]);
 
   if (savedSettings) {
     appState.settings = {
@@ -450,13 +764,16 @@ async function loadStateFromDB() {
       perDeckLimits: savedSettings.perDeckLimits || {},
       sections: ensureSections(savedSettings.sections),
       deckMeta: savedSettings.deckMeta || {},
+      flaggedCards: savedSettings.flaggedCards || {},
     };
   } else {
     appState.settings.sections = ensureSections(appState.settings.sections);
     appState.settings.deckMeta = appState.settings.deckMeta || {};
+    appState.settings.flaggedCards = appState.settings.flaggedCards || {};
   }
 
   appState.decks = decks.sort((a, b) => getDeckDisplayName(a).localeCompare(getDeckDisplayName(b)));
+  appState.allCards = allCards;
   appState.cardsByDeck = new Map();
   for (const card of allCards) {
     if (!appState.cardsByDeck.has(card.deckId)) {
@@ -477,6 +794,9 @@ async function loadStateFromDB() {
   appState.dailyReviews = dailyRev || {};
   appState.syncedRepoFiles = syncedFiles || {};
   appState.lastSyncedAt = lastSync || null;
+  appState.hasUnsyncedProgress = Boolean(hasUnsynced);
+  appState.remoteProgressEtag = savedEtag || null;
+  appState.pendingUploadNames = (pendingUploads || []).map((u) => u.name).filter(Boolean);
 }
 
 async function seedStarterDeck() {
@@ -614,24 +934,60 @@ function renderSectionNav() {
     for (const item of subjectItems) {
       const btn = document.createElement('button');
       btn.type = 'button';
-      btn.className = `nav-link${appState.activeSection === item.id && appState.view !== 'study' ? ' is-active' : ''}`;
+      btn.className = `nav-link${appState.activeSection === item.id && appState.view === 'home' ? ' is-active' : ''}`;
       btn.textContent = item.label;
       btn.setAttribute('aria-current', appState.activeSection === item.id ? 'page' : 'false');
       btn.addEventListener('click', () => selectSection(item.id));
       navEl.appendChild(btn);
     }
+
+    const quizDivider = document.createElement('span');
+    quizDivider.className = 'nav-divider';
+    quizDivider.setAttribute('aria-hidden', 'true');
+    navEl.appendChild(quizDivider);
+
+    // Quiz Mode tab (Full Review + per-subject MCQ tabs)
+    const quizBtn = document.createElement('button');
+    quizBtn.type = 'button';
+    quizBtn.className = `nav-link${appState.activeSection === 'quiz' && appState.view === 'quiz' ? ' is-active' : ''}`;
+    quizBtn.textContent = 'Quiz';
+    quizBtn.setAttribute('aria-current', appState.activeSection === 'quiz' ? 'page' : 'false');
+    quizBtn.addEventListener('click', () => selectSection('quiz'));
+    navEl.appendChild(quizBtn);
   }
 }
 
-function selectSection(sectionId) {
+function selectSection(sectionId, { quizScope = null } = {}) {
   if (appState.view === 'study') {
     cleanupStudyResources();
     dom.topbar.classList.remove('is-studying');
     dom.viewStudy.classList.add('hidden');
   }
 
+  if (appState.quiz.active && sectionId !== 'quiz') {
+    cleanupQuizResources();
+    appState.quiz.active = false;
+    appState.quiz.finished = false;
+  }
+
   appState.activeSection = sectionId;
+
+  if (sectionId === 'quiz') {
+    appState.view = 'quiz';
+    if (quizScope) {
+      appState.quiz.scope = quizScope;
+      appState.quiz.active = false;
+      appState.quiz.finished = false;
+    }
+    dom.viewHome.classList.add('hidden');
+    dom.viewQuiz.classList.remove('hidden');
+    renderSectionNav();
+    renderQuizView();
+    return;
+  }
+
   appState.view = 'home';
+  dom.viewQuiz.classList.add('hidden');
   dom.viewHome.classList.remove('hidden');
   renderSectionNav();
   renderHome();
@@ -1049,6 +1405,12 @@ function renderHome() {
 
   dom.decksHeading.textContent = isFilteredSection && activeSectionName ? activeSectionName : 'All Decks';
   dom.decksHeading.classList.toggle('is-sub', isRecentActivity);
+  dom.btnQuizSection.classList.toggle('hidden', !isFilteredSection || !activeSectionName);
+  if (isFilteredSection && activeSectionName) {
+    dom.btnQuizSection.textContent = `Quiz ${activeSectionName}`;
+  }
+
+  refreshQuickRevisionAside();
 
   // Update dropzone text depending on GitHub connection & active section
   const ghReady = isGitHubConfigured(appState.githubConfig);
@@ -1238,21 +1600,42 @@ async function importSingleApkg(file) {
     await loadStateFromDB();
     renderHome();
 
-    // Auto-commit to GitHub /decks/ if connected & online
-    if (isGitHubConfigured(appState.githubConfig) && navigator.onLine) {
+    // Auto-commit to GitHub /decks/ on Wi-Fi, or queue in IndexedDB on Cellular/Offline
+    if (isGitHubConfigured(appState.githubConfig)) {
       const safeName = sanitizeApkgFilename(file.name);
-      showImportProgress(96, `Committing ${safeName} to GitHub /decks/...`);
-      try {
-        const uploaded = await uploadApkgToRepo(appState.githubConfig, safeName, arrayBuffer);
-        if (uploaded.sha) {
-          appState.syncedRepoFiles[uploaded.name] = uploaded.sha;
-          await db.setMeta('syncedRepoFiles', appState.syncedRepoFiles);
+      if (shouldTransferHeavyDecks({ forceHeavy: false })) {
+        showImportProgress(96, `Committing ${safeName} to GitHub /decks/...`);
+        try {
+          const uploaded = await uploadApkgToRepo(appState.githubConfig, safeName, arrayBuffer);
+          if (uploaded.sha) {
+            appState.syncedRepoFiles[uploaded.name] = uploaded.sha;
+            await db.setMeta('syncedRepoFiles', appState.syncedRepoFiles);
+          }
+          hideImportProgress();
+          showToast(`Imported ${cards.length} cards & saved to GitHub /decks/${uploaded.name}`, 'success');
+        } catch (ghErr) {
+          // Queue for automatic retry when connection stabilizes
+          await db.put('pendingUploads', {
+            name: safeName,
+            buffer: arrayBuffer.slice(0),
+            addedAt: new Date().toISOString(),
+          });
+          await loadStateFromDB();
+          refreshSyncIndicators();
+          hideImportProgress();
+          showToast(`Imported locally (${cards.length} cards). Queued for GitHub upload when connection improves.`, 'error');
         }
+      } else {
+        await db.put('pendingUploads', {
+          name: safeName,
+          buffer: arrayBuffer.slice(0),
+          addedAt: new Date().toISOString(),
+        });
+        await loadStateFromDB();
+        refreshSyncIndicators();
         hideImportProgress();
-        showToast(`Imported ${cards.length} cards & saved to GitHub /decks/${uploaded.name}`, 'success');
-      } catch (ghErr) {
-        hideImportProgress();
-        showToast(`Imported locally (${cards.length} cards), but GitHub commit failed: ${ghErr.message}`, 'error');
+        const reason = navigator.onLine ? 'Wi-Fi connects (saving mobile data)' : 'back online';
+        showToast(`Imported ${cards.length} cards locally. Will upload to GitHub when ${reason}.`, 'success');
       }
     } else {
       hideImportProgress();
@@ -1289,6 +1672,8 @@ async function startStudySession(deckId) {
   appState.view = 'study';
   appState.session = {
     deckId,
+    customTitle: null,
+    customQueue: null,
     extraNewAllowance: 0,
     currentCard: null,
     revealed: false,
@@ -1303,6 +1688,7 @@ async function startStudySession(deckId) {
 
   dom.topbar.classList.add('is-studying');
   dom.viewHome.classList.add('hidden');
+  dom.viewQuiz.classList.add('hidden');
   dom.viewStudy.classList.remove('hidden');
   dom.studyDeckName.textContent = getDeckDisplayName(deck);
   dom.btnStudyUndo.disabled = true;
@@ -1310,14 +1696,69 @@ async function startStudySession(deckId) {
   await loadNextStudyCard();
 }
 
+async function startCustomStudySession(title, cards) {
+  if (!Array.isArray(cards) || cards.length === 0) {
+    showToast('No matching cards available to study.', 'error');
+    return;
+  }
+
+  cleanupStudyResources();
+  closeSearchModal();
+
+  appState.view = 'study';
+  appState.session = {
+    deckId: null,
+    customTitle: title,
+    customQueue: [...cards],
+    extraNewAllowance: 0,
+    currentCard: null,
+    revealed: false,
+    projections: null,
+    reviewedThisSession: 0,
+    initialQueueSize: cards.length,
+    undoStack: [],
+    activeBlobUrls: [],
+    activeAudio: null,
+    currentSideAudioUrls: [],
+  };
+
+  dom.topbar.classList.add('is-studying');
+  dom.viewHome.classList.add('hidden');
+  dom.viewQuiz.classList.add('hidden');
+  dom.viewStudy.classList.remove('hidden');
+  dom.studyDeckName.textContent = title;
+  dom.btnStudyUndo.disabled = true;
+
+  await loadNextStudyCard();
+}
+
 function exitStudySession() {
+  const reviewedCount = appState.session.reviewedThisSession;
   cleanupStudyResources();
   dom.topbar.classList.remove('is-studying');
   dom.viewStudy.classList.add('hidden');
-  appState.view = 'home';
-  dom.viewHome.classList.remove('hidden');
-  renderSectionNav();
-  renderHome();
+
+  if (appState.activeSection === 'quiz') {
+    appState.view = 'quiz';
+    dom.viewQuiz.classList.remove('hidden');
+    renderSectionNav();
+    renderQuizView();
+  } else {
+    appState.view = 'home';
+    dom.viewHome.classList.remove('hidden');
+    renderSectionNav();
+    renderHome();
+  }
+
+  // Push lightweight progress update when leaving study session if reviews happened
+  if (
+    reviewedCount > 0 &&
+    appState.hasUnsyncedProgress &&
+    isGitHubConfigured(appState.githubConfig) &&
+    shouldAllowProgressSync({ manual: false })
+  ) {
+    syncWithGitHub({ silent: true, pullDecks: false, manual: false });
+  }
 }
 
 function cleanupStudyResources() {
@@ -1335,37 +1776,66 @@ async function loadNextStudyCard(forcedCard = null) {
   cleanupStudyResources();
   resetSwipeTransform();
 
-  const { deckId, extraNewAllowance } = appState.session;
-  const stats = getDeckQueueStats(deckId, extraNewAllowance);
+  const isCustom = Array.isArray(appState.session.customQueue);
+  let nextCard = null;
+  let remainingUnseenBeyondCap = 0;
 
-  // Update top study queue counters
-  dom.countNew.textContent = String(stats.counts.newCount);
-  dom.countLearning.textContent = String(stats.counts.learningCount);
-  dom.countReview.textContent = String(stats.counts.reviewCount);
+  if (isCustom) {
+    const remaining = appState.session.customQueue;
+    let newC = 0;
+    let learnC = 0;
+    let revC = 0;
+    for (const c of remaining) {
+      const p = appState.progressMap.get(c.id);
+      if (!p || p.state === State.New) newC += 1;
+      else if (p.state === State.Learning || p.state === State.Relearning) learnC += 1;
+      else revC += 1;
+    }
+    dom.countNew.textContent = String(newC);
+    dom.countLearning.textContent = String(learnC);
+    dom.countReview.textContent = String(revC);
 
-  // Update subtle progress bar
-  const doneCount = appState.session.reviewedThisSession;
-  const totalEst = Math.max(doneCount + stats.counts.totalDue, appState.session.initialQueueSize, 1);
-  const progressPct = Math.min(100, Math.round((doneCount / totalEst) * 100));
-  dom.studyProgressFill.style.width = `${progressPct}%`;
+    const doneCount = appState.session.reviewedThisSession;
+    const totalEst = Math.max(doneCount + remaining.length, appState.session.initialQueueSize, 1);
+    dom.studyProgressFill.style.width = `${Math.min(100, Math.round((doneCount / totalEst) * 100))}%`;
 
-  // Pick next card priority: due Learning -> due Review -> available New -> learn-ahead
-  const nextCard =
-    forcedCard ||
-    stats.dueLearning[0] ||
-    stats.dueReviews[0] ||
-    stats.availableNew[0] ||
-    stats.learnAhead[0] ||
-    null;
+    nextCard = forcedCard || remaining[0] || null;
+  } else {
+    const { deckId, extraNewAllowance } = appState.session;
+    const stats = getDeckQueueStats(deckId, extraNewAllowance);
+
+    // Update top study queue counters
+    dom.countNew.textContent = String(stats.counts.newCount);
+    dom.countLearning.textContent = String(stats.counts.learningCount);
+    dom.countReview.textContent = String(stats.counts.reviewCount);
+
+    // Update subtle progress bar
+    const doneCount = appState.session.reviewedThisSession;
+    const totalEst = Math.max(doneCount + stats.counts.totalDue, appState.session.initialQueueSize, 1);
+    const progressPct = Math.min(100, Math.round((doneCount / totalEst) * 100));
+    dom.studyProgressFill.style.width = `${progressPct}%`;
+
+    // Pick next card priority: due Learning -> due Review -> available New -> learn-ahead
+    nextCard =
+      forcedCard ||
+      stats.dueLearning[0] ||
+      stats.dueReviews[0] ||
+      stats.availableNew[0] ||
+      stats.learnAhead[0] ||
+      null;
+    remainingUnseenBeyondCap = stats.counts.remainingUnseenBeyondCap;
+  }
 
   if (!nextCard) {
-    showStudyComplete(stats.counts.remainingUnseenBeyondCap);
+    showStudyComplete(remainingUnseenBeyondCap);
     return;
   }
 
   appState.session.currentCard = nextCard;
   appState.session.revealed = false;
   appState.session.projections = null;
+
+  updateFlagButtonState(dom.btnStudyFlag, isCardFlagged(nextCard.id));
 
   dom.studyComplete.classList.add('hidden');
   dom.flashcard.classList.remove('hidden');
@@ -1508,13 +1978,23 @@ async function submitRating(rating) {
 
   appState.session.reviewedThisSession += 1;
 
-  // Persist to IndexedDB immediately
+  // Advance custom filtered queue (re-queue at end if rated Again so you master it!)
+  if (Array.isArray(appState.session.customQueue)) {
+    const idx = appState.session.customQueue.findIndex((c) => c.id === card.id);
+    if (idx !== -1) appState.session.customQueue.splice(idx, 1);
+    if (rating === Rating.Again) {
+      appState.session.customQueue.push(card);
+    }
+  }
+
+  // Persist to IndexedDB immediately & mark dirty for smart batched sync
   await Promise.all([
     db.put('progress', nextProgress),
     db.put('reviewLogs', logEntry),
     db.setMeta('dailyReviews', appState.dailyReviews),
     db.setMeta('dailyNewCounts', appState.dailyNewCounts),
   ]);
+  await markProgressDirty({ scheduleBatch: true });
 
   // Ensure cardFront visibility resets before loading next card
   dom.cardFront.classList.remove('hidden');
@@ -1553,10 +2033,16 @@ async function undoLastRating() {
 
   appState.session.reviewedThisSession = Math.max(0, appState.session.reviewedThisSession - 1);
 
+  if (Array.isArray(appState.session.customQueue)) {
+    appState.session.customQueue = appState.session.customQueue.filter((c) => c.id !== snap.card.id);
+    appState.session.customQueue.unshift(snap.card);
+  }
+
   await Promise.all([
     db.setMeta('dailyReviews', appState.dailyReviews),
     db.setMeta('dailyNewCounts', appState.dailyNewCounts),
   ]);
+  await markProgressDirty({ scheduleBatch: true });
 
   dom.cardFront.classList.remove('hidden');
   await loadNextStudyCard(snap.card);
@@ -1580,17 +2066,17 @@ function showStudyComplete(remainingUnseenBeyondCap) {
     dom.btnStudyExtraNew.classList.add('hidden');
   }
 
-  // Automatically sync progress.json on session completion if GitHub is connected
+  // Automatically sync compact progress.json on session completion if allowed by network policy
   if (
     appState.session.reviewedThisSession > 0 &&
     isGitHubConfigured(appState.githubConfig) &&
-    navigator.onLine
+    shouldAllowProgressSync({ manual: false })
   ) {
-    syncWithGitHub({ silent: true, pullDecks: false });
+    syncWithGitHub({ silent: true, pullDecks: false, manual: false });
   }
 }
 
-async function hydrateCardImages(container, deckId) {
+async function hydrateCardImages(container, deckId, blobBucket = appState.session.activeBlobUrls) {
   const imgs = Array.from(container.querySelectorAll('img'));
   for (const img of imgs) {
     img.referrerPolicy = 'no-referrer';
@@ -1621,7 +2107,7 @@ async function hydrateCardImages(container, deckId) {
     const mediaRow = await db.get('media', `${deckId}::${decoded}`);
     if (mediaRow && mediaRow.blob) {
       const blobUrl = URL.createObjectURL(mediaRow.blob);
-      appState.session.activeBlobUrls.push(blobUrl);
+      blobBucket.push(blobUrl);
       img.src = blobUrl;
       attachImageFallback(img);
     } else {
@@ -1724,6 +2210,792 @@ function replayCurrentAudio() {
   if (!urls || urls.length === 0) return;
   const activeBtn = document.querySelector(`button[data-audio-url="${CSS.escape(urls[0])}"]`);
   playAudioUrl(urls[0], activeBtn);
+}
+
+// ============================================================================
+// 7B. Bookmarks/Flagging, MCQ Quiz Mode & Offline Card Search
+// ============================================================================
+
+function isCardFlagged(cardId) {
+  return Boolean(appState.settings.flaggedCards?.[cardId]?.flagged);
+}
+
+function updateFlagButtonState(btnEl, flagged) {
+  if (!btnEl) return;
+  btnEl.classList.toggle('is-flagged', Boolean(flagged));
+  btnEl.setAttribute('aria-pressed', flagged ? 'true' : 'false');
+  btnEl.title = flagged ? 'Remove flag (F)' : 'Flag card (F)';
+}
+
+function createFlagIconElement() {
+  const svgNS = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(svgNS, 'svg');
+  svg.setAttribute('class', 'icon-sm');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '1.9');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+
+  const p1 = document.createElementNS(svgNS, 'path');
+  p1.setAttribute('d', 'M5 3v18');
+  const p2 = document.createElementNS(svgNS, 'path');
+  p2.setAttribute('d', 'M5 4h11l-2.5 5L16 14H5');
+  svg.appendChild(p1);
+  svg.appendChild(p2);
+  return svg;
+}
+
+async function toggleCardFlag(cardId, { silent = false } = {}) {
+  if (!cardId) return false;
+  if (!appState.settings.flaggedCards || typeof appState.settings.flaggedCards !== 'object') {
+    appState.settings.flaggedCards = {};
+  }
+  const next = !isCardFlagged(cardId);
+  appState.settings.flaggedCards[cardId] = {
+    flagged: next,
+    updatedAt: new Date().toISOString(),
+  };
+
+  await persistSettings();
+  if (!silent) {
+    showToast(next ? 'Card flagged for revision' : 'Removed flag from card');
+  }
+  return next;
+}
+
+async function setCardsFlagged(cardIds, flagged = true) {
+  if (!Array.isArray(cardIds) || cardIds.length === 0) return 0;
+  if (!appState.settings.flaggedCards || typeof appState.settings.flaggedCards !== 'object') {
+    appState.settings.flaggedCards = {};
+  }
+  const nowIso = new Date().toISOString();
+  let changed = 0;
+  for (const id of cardIds) {
+    if (!id) continue;
+    if (isCardFlagged(id) !== flagged) {
+      appState.settings.flaggedCards[id] = { flagged, updatedAt: nowIso };
+      changed += 1;
+    }
+  }
+  if (changed > 0) {
+    await persistSettings();
+  }
+  return changed;
+}
+
+function getFlaggedCards() {
+  return appState.allCards.filter((c) => isCardFlagged(c.id));
+}
+
+function getWeakCards() {
+  const latestRatingMap = buildLatestRatingMap(appState.reviewLogs);
+  return appState.allCards.filter((c) => isCardWeak(c, appState.progressMap, latestRatingMap));
+}
+
+function refreshQuickRevisionAside() {
+  const flaggedCount = getFlaggedCards().length;
+  const weakCount = getWeakCards().length;
+  const studiedCount = appState.allCards.filter((c) => isCardStudied(c, appState.progressMap)).length;
+
+  dom.btnAsideFlagged.textContent = `Flagged (${flaggedCount})`;
+  dom.btnAsideWeak.textContent = `Weak Cards (${weakCount})`;
+
+  if (appState.allCards.length === 0) {
+    dom.asideRevisionMeta.textContent =
+      'Import decks to search facts offline, bookmark tricky cards, or take MCQ quizzes.';
+  } else if (flaggedCount > 0 || weakCount > 0) {
+    dom.asideRevisionMeta.textContent = `${studiedCount} studied · ${flaggedCount} flagged · ${weakCount} weak cards ready for revision.`;
+  } else {
+    dom.asideRevisionMeta.textContent = `${studiedCount} of ${appState.allCards.length} cards studied. Press F while studying to bookmark tricky facts.`;
+  }
+}
+
+function cleanupQuizResources() {
+  if (appState.quiz.activeBlobUrls.length > 0) {
+    for (const url of appState.quiz.activeBlobUrls) {
+      URL.revokeObjectURL(url);
+    }
+    appState.quiz.activeBlobUrls = [];
+  }
+}
+
+function getQuizScopes() {
+  const buckets = buildSubjectBuckets({
+    allCards: appState.allCards,
+    sections: appState.settings.sections,
+    getDeckSectionId,
+  });
+  return [{ id: 'full-review', name: 'Full Review' }, ...buckets.map((b) => ({ id: b.id, name: b.name }))];
+}
+
+function renderQuizView() {
+  const scopes = getQuizScopes();
+  if (!scopes.some((s) => s.id === appState.quiz.scope)) {
+    appState.quiz.scope = 'full-review';
+  }
+
+  const isRunning = appState.quiz.active;
+  const isFinished = !isRunning && appState.quiz.finished;
+  const isSetup = !isRunning && !isFinished;
+
+  dom.quizHeaderBlock.classList.toggle('hidden', isRunning);
+  dom.quizScopeTabs.classList.toggle('hidden', isRunning);
+  dom.quizSetup.classList.toggle('hidden', !isSetup);
+  dom.quizStage.classList.toggle('hidden', !isRunning);
+  dom.quizResults.classList.toggle('hidden', !isFinished);
+
+  if (isSetup) {
+    renderQuizScopeTabs(scopes);
+    renderQuizSetup(scopes);
+  } else if (isRunning) {
+    renderActiveQuizQuestion();
+  } else if (isFinished) {
+    renderQuizScopeTabs(scopes);
+    renderQuizResults();
+  }
+}
+
+function renderQuizScopeTabs(scopes) {
+  dom.quizScopeTabs.textContent = '';
+
+  for (const tab of scopes) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.role = 'tab';
+    const active = appState.quiz.scope === tab.id;
+    btn.className = `nav-link${active ? ' is-active' : ''}`;
+    btn.textContent = tab.name;
+    btn.setAttribute('aria-selected', active ? 'true' : 'false');
+    btn.addEventListener('click', () => {
+      appState.quiz.scope = tab.id;
+      appState.quiz.active = false;
+      appState.quiz.finished = false;
+      if (tab.id === 'full-review') {
+        if (![5, 10, 15, 20].includes(Number(appState.quiz.countPerSubject))) {
+          appState.quiz.countPerSubject = 10;
+        }
+      } else {
+        if (
+          appState.quiz.countPerSubject !== 'all' &&
+          ![10, 20, 30].includes(Number(appState.quiz.countPerSubject))
+        ) {
+          appState.quiz.countPerSubject = 10;
+        }
+      }
+      renderQuizView();
+    });
+    dom.quizScopeTabs.appendChild(btn);
+  }
+}
+
+function renderQuizSetup(scopes) {
+  const isFullReview = appState.quiz.scope === 'full-review';
+  const activeScopeObj = scopes.find((s) => s.id === appState.quiz.scope) || {
+    id: 'full-review',
+    name: 'Full Review',
+  };
+
+  dom.quizSubtitle.textContent = isFullReview
+    ? 'Mixed-subject MCQ review sampling studied questions from every subject'
+    : `${activeScopeObj.name} multiple-choice quiz from your cards`;
+
+  // Sync pool segmented buttons
+  document.querySelectorAll('button[data-quiz-pool]').forEach((btn) => {
+    btn.classList.toggle('active', btn.getAttribute('data-quiz-pool') === appState.quiz.pool);
+  });
+
+  // Render count options dynamically (5/10/15/20 per subject for Full Review; 10/20/30/All for single subject)
+  dom.quizCountLabel.textContent = isFullReview ? 'Questions per Subject' : 'Number of Questions';
+  const countChoices = isFullReview
+    ? [
+        { val: 5, label: '5' },
+        { val: 10, label: '10' },
+        { val: 15, label: '15' },
+        { val: 20, label: '20' },
+      ]
+    : [
+        { val: 10, label: '10' },
+        { val: 20, label: '20' },
+        { val: 30, label: '30' },
+        { val: 'all', label: 'All' },
+      ];
+
+  if (!countChoices.some((c) => String(c.val) === String(appState.quiz.countPerSubject))) {
+    appState.quiz.countPerSubject = 10;
+  }
+
+  dom.quizCountGroup.textContent = '';
+  for (const choice of countChoices) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `segmented-btn${String(appState.quiz.countPerSubject) === String(choice.val) ? ' active' : ''}`;
+    btn.setAttribute('data-quiz-count', String(choice.val));
+    btn.textContent = choice.label;
+    btn.addEventListener('click', () => {
+      appState.quiz.countPerSubject = choice.val === 'all' ? 'all' : Number(choice.val);
+      renderQuizSetup(getQuizScopes());
+    });
+    dom.quizCountGroup.appendChild(btn);
+  }
+
+  const summary = computeQuizPoolSummary({
+    allCards: appState.allCards,
+    sections: appState.settings.sections,
+    getDeckSectionId,
+    progressMap: appState.progressMap,
+    reviewLogs: appState.reviewLogs,
+    isFlaggedFn: isCardFlagged,
+    scope: appState.quiz.scope,
+    pool: appState.quiz.pool,
+    countPerSubject: appState.quiz.countPerSubject,
+  });
+
+  const poolNames = {
+    studied: 'studied',
+    weak: 'weak/missed',
+    flagged: 'flagged',
+    all: 'available',
+  };
+  const poolWord = poolNames[appState.quiz.pool] || 'available';
+
+  if (isFullReview) {
+    dom.quizPoolHeading.textContent = `Subjects Included (Up to ${appState.quiz.countPerSubject} Each)`;
+  } else {
+    dom.quizPoolHeading.textContent = `${activeScopeObj.name} Question Pool`;
+  }
+
+  dom.quizPoolList.textContent = '';
+  if (summary.rows.length === 0) {
+    const empty = document.createElement('p');
+    empty.className = 'meta-line';
+    empty.textContent = 'No decks in this section yet.';
+    dom.quizPoolList.appendChild(empty);
+  } else {
+    for (const row of summary.rows) {
+      const item = document.createElement('div');
+      item.className = 'quiz-pool-row';
+
+      const nameEl = document.createElement('span');
+      nameEl.className = 'quiz-pool-name';
+      nameEl.textContent = row.name;
+
+      const metaEl = document.createElement('span');
+      metaEl.className = `quiz-pool-meta mono-num${row.willPick > 0 ? ' is-ready' : ''}`;
+      if (row.totalInSubject === 0) {
+        metaEl.textContent = 'No decks';
+      } else if (row.available === 0) {
+        metaEl.textContent = `0 ${poolWord}`;
+      } else {
+        metaEl.textContent = `${row.willPick} picked (${row.available} ${poolWord})`;
+      }
+
+      item.appendChild(nameEl);
+      item.appendChild(metaEl);
+      dom.quizPoolList.appendChild(item);
+    }
+  }
+
+  const canStart = summary.totalWillPick > 0;
+  dom.btnStartQuiz.disabled = !canStart;
+  dom.btnQuizStudyDrill.disabled = !canStart;
+  dom.btnStartQuiz.textContent = canStart
+    ? `Start MCQ Quiz (${summary.totalWillPick} ${summary.totalWillPick === 1 ? 'Question' : 'Questions'})`
+    : 'Start MCQ Quiz';
+
+  const showSwitchAll = appState.quiz.pool !== 'all' && !canStart && appState.allCards.length > 0;
+  dom.btnQuizSwitchAll.classList.toggle('hidden', !showSwitchAll);
+
+  if (canStart) {
+    const subjectsWithCards = summary.rows.filter((r) => r.willPick > 0).length;
+    if (isFullReview) {
+      dom.quizSetupNote.textContent = `Ready: ${summary.totalWillPick} ${poolWord} questions sampled across ${subjectsWithCards} ${subjectsWithCards === 1 ? 'subject' : 'subjects'}, shuffled for exam-style recall.`;
+    } else {
+      dom.quizSetupNote.textContent = `Ready: ${summary.totalWillPick} of ${summary.totalAvailable} ${poolWord} questions in ${activeScopeObj.name}.`;
+    }
+  } else if (appState.allCards.length === 0) {
+    dom.quizSetupNote.textContent =
+      'Import at least one Anki .apkg deck first, then come back here for exam quizzes.';
+  } else if (appState.quiz.pool === 'studied') {
+    dom.quizSetupNote.textContent =
+      'No studied cards in this selection yet. Study a few flashcards first, or switch to All Cards to quiz immediately.';
+  } else if (appState.quiz.pool === 'weak') {
+    dom.quizSetupNote.textContent =
+      'No weak or missed cards in this selection right now — great retention!';
+  } else if (appState.quiz.pool === 'flagged') {
+    dom.quizSetupNote.textContent =
+      'No flagged cards in this selection yet. Tap the flag icon (or press F) while studying to bookmark important facts.';
+  } else {
+    dom.quizSetupNote.textContent = 'No cards with readable question & answer text in this section yet.';
+  }
+}
+
+function startQuizSession({ explicitCards = null, label = null } = {}) {
+  const decksById = new Map(appState.decks.map((d) => [d.id, d]));
+
+  const questions = generateMcqQuiz({
+    allCards: appState.allCards,
+    sections: appState.settings.sections,
+    getDeckSectionId,
+    getDeckDisplayName,
+    decksById,
+    progressMap: appState.progressMap,
+    reviewLogs: appState.reviewLogs,
+    isFlaggedFn: isCardFlagged,
+    scope: appState.quiz.scope,
+    pool: appState.quiz.pool,
+    countPerSubject: appState.quiz.countPerSubject,
+    explicitCards,
+  });
+
+  if (questions.length === 0) {
+    showToast('No quiz questions available for this selection.', 'error');
+    return;
+  }
+
+  closeSearchModal();
+  cleanupQuizResources();
+
+  if (appState.view === 'study') {
+    cleanupStudyResources();
+    dom.topbar.classList.remove('is-studying');
+    dom.viewStudy.classList.add('hidden');
+  }
+
+  appState.activeSection = 'quiz';
+  appState.view = 'quiz';
+  dom.viewHome.classList.add('hidden');
+  dom.viewQuiz.classList.remove('hidden');
+
+  appState.quiz.active = true;
+  appState.quiz.finished = false;
+  appState.quiz.questions = questions;
+  appState.quiz.index = 0;
+  appState.quiz.answered = false;
+  appState.quiz.correctCount = 0;
+  appState.quiz.missed = [];
+  appState.quiz.subjectStats = {};
+  appState.quiz.startedAtMs = Date.now();
+  appState.quiz.customLabel = label || null;
+
+  renderSectionNav();
+  renderQuizView();
+}
+
+async function renderActiveQuizQuestion() {
+  cleanupQuizResources();
+
+  const q = appState.quiz.questions[appState.quiz.index];
+  if (!q) {
+    appState.quiz.active = false;
+    appState.quiz.finished = true;
+    renderQuizView();
+    return;
+  }
+
+  appState.quiz.answered = false;
+
+  const total = appState.quiz.questions.length;
+  const pct = Math.round((appState.quiz.index / Math.max(total, 1)) * 100);
+  dom.quizProgressFill.style.width = `${pct}%`;
+  dom.quizCounter.textContent = `${appState.quiz.index + 1} / ${total}`;
+  dom.quizQuestionSubject.textContent = q.subjectName;
+  dom.quizLiveScore.textContent = `${appState.quiz.correctCount} correct`;
+  dom.quizQuestionDeck.textContent = q.deckName;
+
+  updateFlagButtonState(dom.btnQuizFlag, isCardFlagged(q.cardId));
+
+  dom.quizQuestionPrompt.innerHTML = sanitizeCardHtml(q.questionHtml);
+  await hydrateCardImages(dom.quizQuestionPrompt, q.deckId, appState.quiz.activeBlobUrls);
+
+  dom.quizOptions.textContent = '';
+  q.options.forEach((opt, idx) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'quiz-option-btn';
+    btn.setAttribute('data-option-index', String(idx));
+
+    const keyEl = document.createElement('span');
+    keyEl.className = 'quiz-option-key';
+    keyEl.textContent = String(idx + 1);
+
+    const textEl = document.createElement('span');
+    textEl.className = 'quiz-option-text';
+    textEl.textContent = opt.text;
+
+    btn.appendChild(keyEl);
+    btn.appendChild(textEl);
+    btn.addEventListener('click', () => handleQuizOptionSelect(idx));
+    dom.quizOptions.appendChild(btn);
+  });
+
+  dom.quizFeedback.classList.add('hidden');
+  dom.btnQuizNext.classList.add('hidden');
+}
+
+function handleQuizOptionSelect(optIdx) {
+  if (!appState.quiz.active || appState.quiz.answered) return;
+  const q = appState.quiz.questions[appState.quiz.index];
+  if (!q || !q.options[optIdx]) return;
+
+  appState.quiz.answered = true;
+  const chosen = q.options[optIdx];
+  const isCorrect = Boolean(chosen.isCorrect);
+
+  if (!appState.quiz.subjectStats[q.subjectName]) {
+    appState.quiz.subjectStats[q.subjectName] = { correct: 0, total: 0 };
+  }
+  appState.quiz.subjectStats[q.subjectName].total += 1;
+
+  if (isCorrect) {
+    appState.quiz.correctCount += 1;
+    appState.quiz.subjectStats[q.subjectName].correct += 1;
+  } else {
+    appState.quiz.missed.push({
+      card: q.card,
+      cardId: q.cardId,
+      subjectName: q.subjectName,
+      deckName: q.deckName,
+      questionText: q.questionText,
+      pickedText: chosen.text,
+      correctAnswer: q.correctAnswer,
+    });
+  }
+
+  const buttons = Array.from(dom.quizOptions.querySelectorAll('button.quiz-option-btn'));
+  buttons.forEach((btn, idx) => {
+    const opt = q.options[idx];
+    btn.disabled = true;
+    if (opt.isCorrect) {
+      btn.classList.add('is-correct');
+    } else if (idx === optIdx && !isCorrect) {
+      btn.classList.add('is-wrong');
+    } else {
+      btn.classList.add('is-dimmed');
+    }
+  });
+
+  dom.quizLiveScore.textContent = `${appState.quiz.correctCount} correct`;
+
+  dom.quizFeedbackStatus.textContent = isCorrect ? 'Correct' : 'Incorrect';
+  dom.quizFeedbackStatus.classList.toggle('is-correct', isCorrect);
+  dom.quizFeedbackStatus.classList.toggle('is-wrong', !isCorrect);
+
+  const detailText =
+    q.fullAnswerText && q.fullAnswerText.length > q.correctAnswer.length + 6
+      ? q.fullAnswerText
+      : q.correctAnswer;
+  dom.quizFeedbackAnswer.textContent = isCorrect
+    ? detailText !== q.correctAnswer
+      ? `Note: ${detailText}`
+      : 'Nice recall.'
+    : `Correct answer: ${detailText}`;
+  dom.quizFeedback.classList.remove('hidden');
+
+  const isLast = appState.quiz.index >= appState.quiz.questions.length - 1;
+  dom.quizNextLabel.textContent = isLast ? 'See Results' : 'Next Question';
+  dom.btnQuizNext.classList.remove('hidden');
+}
+
+function advanceQuizQuestion() {
+  if (!appState.quiz.active || !appState.quiz.answered) return;
+  appState.quiz.index += 1;
+  if (appState.quiz.index >= appState.quiz.questions.length) {
+    cleanupQuizResources();
+    appState.quiz.active = false;
+    appState.quiz.finished = true;
+    dom.quizProgressFill.style.width = '100%';
+    renderQuizView();
+  } else {
+    renderActiveQuizQuestion();
+  }
+}
+
+function renderQuizResults() {
+  const total = appState.quiz.questions.length;
+  const correct = appState.quiz.correctCount;
+  const pct = total > 0 ? Math.round((correct / total) * 100) : 0;
+  const elapsedSec = Math.max(1, Math.round((Date.now() - (appState.quiz.startedAtMs || Date.now())) / 1000));
+  const mins = Math.floor(elapsedSec / 60);
+  const secs = elapsedSec % 60;
+  const timeStr = mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
+
+  dom.quizFinalScore.textContent = `${correct} / ${total}`;
+  dom.quizFinalPct.textContent = `${pct}%`;
+  dom.quizFinalTime.textContent = timeStr;
+
+  const missedCount = appState.quiz.missed.length;
+  if (missedCount === 0) {
+    dom.quizResultsSummary.textContent = 'Perfect score! Every question answered correctly.';
+  } else if (pct >= 80) {
+    dom.quizResultsSummary.textContent = `Strong exam readiness — ${missedCount} ${missedCount === 1 ? 'question' : 'questions'} to review below.`;
+  } else {
+    dom.quizResultsSummary.textContent = `You missed ${missedCount} ${missedCount === 1 ? 'question' : 'questions'}. Retry missed items or flag them for quick revision.`;
+  }
+
+  dom.btnQuizRetryMissed.classList.toggle('hidden', missedCount === 0);
+  dom.btnQuizFlagMissed.classList.toggle('hidden', missedCount === 0);
+
+  // Per-subject score breakdown (shown when >= 2 subjects participated)
+  const subjectEntries = Object.entries(appState.quiz.subjectStats || {});
+  dom.quizSubjectScoresWrap.classList.toggle('hidden', subjectEntries.length <= 1);
+  dom.quizSubjectScores.textContent = '';
+
+  if (subjectEntries.length > 1) {
+    subjectEntries.sort((a, b) => a[0].localeCompare(b[0]));
+    for (const [subName, st] of subjectEntries) {
+      const subPct = st.total > 0 ? Math.round((st.correct / st.total) * 100) : 0;
+      const item = document.createElement('div');
+      item.className = 'breakdown-item';
+
+      const top = document.createElement('div');
+      top.className = 'breakdown-top';
+      const nameEl = document.createElement('span');
+      nameEl.className = 'breakdown-name';
+      nameEl.textContent = subName;
+      const valEl = document.createElement('span');
+      valEl.className = 'breakdown-val mono-num';
+      valEl.textContent = `${st.correct} / ${st.total} (${subPct}%)`;
+      top.appendChild(nameEl);
+      top.appendChild(valEl);
+
+      const track = document.createElement('div');
+      track.className = 'breakdown-track';
+      const fill = document.createElement('div');
+      const tone = subPct >= 75 ? 'is-good' : subPct >= 50 ? 'is-hard' : 'is-again';
+      fill.className = `breakdown-fill ${tone}`;
+      fill.style.width = `${Math.max(4, subPct)}%`;
+      track.appendChild(fill);
+
+      item.appendChild(top);
+      item.appendChild(track);
+      dom.quizSubjectScores.appendChild(item);
+    }
+  }
+
+  // Missed questions review list
+  dom.quizMissedWrap.classList.toggle('hidden', missedCount === 0);
+  dom.quizMissedList.textContent = '';
+
+  for (const m of appState.quiz.missed) {
+    const row = document.createElement('div');
+    row.className = 'quiz-missed-item';
+
+    const top = document.createElement('div');
+    top.className = 'quiz-missed-top';
+
+    const qEl = document.createElement('div');
+    qEl.className = 'quiz-missed-q';
+    qEl.textContent = m.questionText;
+
+    const flagBtn = document.createElement('button');
+    flagBtn.type = 'button';
+    flagBtn.className = 'icon-btn flag-btn';
+    flagBtn.appendChild(createFlagIconElement());
+    updateFlagButtonState(flagBtn, isCardFlagged(m.cardId));
+    flagBtn.addEventListener('click', async () => {
+      const flagged = await toggleCardFlag(m.cardId);
+      updateFlagButtonState(flagBtn, flagged);
+    });
+
+    top.appendChild(qEl);
+    top.appendChild(flagBtn);
+
+    const meta = document.createElement('div');
+    meta.className = 'search-result-meta';
+    meta.textContent = `${m.subjectName} · ${m.deckName}`;
+
+    const answers = document.createElement('div');
+    answers.className = 'quiz-missed-answers';
+    const pickedEl = document.createElement('span');
+    pickedEl.className = 'quiz-missed-picked';
+    pickedEl.textContent = `Your answer: ${m.pickedText}`;
+    const correctEl = document.createElement('span');
+    correctEl.className = 'quiz-missed-correct';
+    correctEl.textContent = `Correct: ${m.correctAnswer}`;
+    answers.appendChild(pickedEl);
+    answers.appendChild(correctEl);
+
+    row.appendChild(top);
+    row.appendChild(meta);
+    row.appendChild(answers);
+    dom.quizMissedList.appendChild(row);
+  }
+}
+
+function exitActiveQuiz() {
+  cleanupQuizResources();
+  appState.quiz.active = false;
+  appState.quiz.finished = false;
+  renderQuizView();
+}
+
+// --- Offline Card Search & Bookmark Browser ---
+
+function openSearchModal({ filter = null, section = null } = {}) {
+  if (filter) appState.search.filter = filter;
+  if (section) appState.search.section = section;
+
+  // Populate section dropdown
+  dom.selectSearchSection.textContent = '';
+  const allOpt = document.createElement('option');
+  allOpt.value = 'all';
+  allOpt.textContent = 'All Sections';
+  dom.selectSearchSection.appendChild(allOpt);
+
+  for (const sec of appState.settings.sections) {
+    const opt = document.createElement('option');
+    opt.value = sec.id;
+    opt.textContent = sec.name;
+    dom.selectSearchSection.appendChild(opt);
+  }
+
+  const hasOthers = appState.allCards.some((c) => !getDeckSectionId(c.deckId));
+  if (hasOthers) {
+    const othersOpt = document.createElement('option');
+    othersOpt.value = 'others';
+    othersOpt.textContent = 'Others';
+    dom.selectSearchSection.appendChild(othersOpt);
+  }
+
+  const validSecValues = Array.from(dom.selectSearchSection.options).map((o) => o.value);
+  if (!validSecValues.includes(appState.search.section)) {
+    appState.search.section = 'all';
+  }
+  dom.selectSearchSection.value = appState.search.section;
+  dom.inputCardSearch.value = appState.search.query;
+
+  dom.modalSearch.classList.remove('hidden');
+  renderSearchResults();
+  setTimeout(() => dom.inputCardSearch.focus(), 30);
+}
+
+function closeSearchModal() {
+  dom.modalSearch.classList.add('hidden');
+}
+
+function renderSearchResults() {
+  document.querySelectorAll('button[data-search-filter]').forEach((btn) => {
+    btn.classList.toggle('active', btn.getAttribute('data-search-filter') === appState.search.filter);
+  });
+
+  const query = (appState.search.query || '').trim().toLowerCase();
+  const filter = appState.search.filter;
+  const sectionFilter = appState.search.section;
+
+  const decksById = new Map(appState.decks.map((d) => [d.id, d]));
+  const latestRatingMap = buildLatestRatingMap(appState.reviewLogs);
+
+  const matched = [];
+  for (const card of appState.allCards) {
+    const flagged = isCardFlagged(card.id);
+    const weak = isCardWeak(card, appState.progressMap, latestRatingMap);
+
+    if (filter === 'flagged' && !flagged) continue;
+    if (filter === 'weak' && !weak) continue;
+
+    const secId = getDeckSectionId(card.deckId) || 'others';
+    if (sectionFilter !== 'all' && secId !== sectionFilter) continue;
+
+    const deck = decksById.get(card.deckId);
+    const deckName = deck ? getDeckDisplayName(deck) : 'Deck';
+    const sectionName = secId === 'others' ? 'Others' : getSectionName(secId) || 'Others';
+    const pair = extractCardTextPair(card);
+
+    if (query) {
+      const hay = `${pair.questionText} ${pair.fullAnswerText} ${deckName} ${sectionName}`.toLowerCase();
+      if (!hay.includes(query)) continue;
+    }
+
+    matched.push({ card, pair, deckName, sectionName, flagged, weak });
+  }
+
+  appState.search.matchedCards = matched.map((m) => m.card);
+
+  const total = matched.length;
+  const limit = 80;
+  dom.searchResultsCount.textContent =
+    total > limit
+      ? `Showing first ${limit} of ${total} matching cards`
+      : `${total} ${total === 1 ? 'card' : 'cards'}`;
+
+  dom.btnSearchStudyFiltered.classList.toggle('hidden', total === 0);
+  dom.btnSearchQuizFiltered.classList.toggle('hidden', total === 0);
+
+  dom.searchResultsList.textContent = '';
+
+  if (total === 0) {
+    const empty = document.createElement('p');
+    empty.className = 'meta-line';
+    if (appState.allCards.length === 0) {
+      empty.textContent = 'No cards loaded yet. Import an .apkg deck to search offline.';
+    } else if (filter === 'flagged') {
+      empty.textContent = 'No flagged cards match this filter. Tap the flag icon (or press F) while studying.';
+    } else if (filter === 'weak') {
+      empty.textContent = 'No weak cards match this filter right now.';
+    } else {
+      empty.textContent = 'No cards match your search.';
+    }
+    dom.searchResultsList.appendChild(empty);
+    return;
+  }
+
+  const fragment = document.createDocumentFragment();
+  for (const item of matched.slice(0, limit)) {
+    const row = document.createElement('div');
+    row.className = 'search-result-row';
+    row.setAttribute('role', 'listitem');
+
+    const main = document.createElement('div');
+    main.className = 'search-result-main';
+
+    const frontEl = document.createElement('div');
+    frontEl.className = 'search-result-front';
+    frontEl.textContent = item.pair.questionText || '(Media card)';
+
+    const backEl = document.createElement('div');
+    backEl.className = 'search-result-back';
+    const answerPreview = item.pair.answerText || item.pair.fullAnswerText || '';
+    backEl.textContent =
+      answerPreview.length > 180 ? `${answerPreview.slice(0, 177).trim()}…` : answerPreview;
+
+    const metaEl = document.createElement('div');
+    metaEl.className = 'search-result-meta';
+    metaEl.textContent = `${item.sectionName} · ${item.deckName}`;
+    if (item.weak) {
+      const sep = document.createTextNode(' · ');
+      const weakSpan = document.createElement('span');
+      weakSpan.className = 'is-weak';
+      weakSpan.textContent = 'Weak';
+      metaEl.appendChild(sep);
+      metaEl.appendChild(weakSpan);
+    }
+
+    main.appendChild(frontEl);
+    if (answerPreview) main.appendChild(backEl);
+    main.appendChild(metaEl);
+
+    const flagBtn = document.createElement('button');
+    flagBtn.type = 'button';
+    flagBtn.className = 'icon-btn flag-btn';
+    flagBtn.appendChild(createFlagIconElement());
+    updateFlagButtonState(flagBtn, item.flagged);
+    flagBtn.addEventListener('click', async () => {
+      const next = await toggleCardFlag(item.card.id, { silent: true });
+      updateFlagButtonState(flagBtn, next);
+      if (appState.search.filter === 'flagged' && !next) {
+        renderSearchResults();
+      }
+    });
+
+    row.appendChild(main);
+    row.appendChild(flagBtn);
+    fragment.appendChild(row);
+  }
+
+  dom.searchResultsList.appendChild(fragment);
 }
 
 // ============================================================================
@@ -1867,89 +3139,213 @@ async function applyMergedProgressPayload(merged) {
   await loadStateFromDB();
 }
 
-async function syncWithGitHub({ silent = false, pullDecks = true } = {}) {
+async function markProgressDirty({ scheduleBatch = false } = {}) {
+  appState.hasUnsyncedProgress = true;
+  await db.setMeta('hasUnsyncedProgress', true);
+  refreshSyncIndicators();
+
+  if (!scheduleBatch) return;
+  if (!isGitHubConfigured(appState.githubConfig)) return;
+  if (!shouldAllowProgressSync({ manual: false })) return;
+
+  // Coalesce multiple reviews into a single low-data push (45s on Cellular, 12s on Wi-Fi)
+  if (appState.debouncedSyncTimer) {
+    clearTimeout(appState.debouncedSyncTimer);
+  }
+  const net = getNetworkProfile();
+  const delayMs = net.tier === 'cellular' ? 45000 : 12000;
+  appState.debouncedSyncTimer = setTimeout(() => {
+    appState.debouncedSyncTimer = null;
+    if (appState.hasUnsyncedProgress && shouldAllowProgressSync({ manual: false })) {
+      syncWithGitHub({ silent: true, pullDecks: false, manual: false });
+    }
+  }, delayMs);
+}
+
+async function syncWithGitHub({
+  silent = false,
+  pullDecks = true,
+  forceHeavy = false,
+  manual = !silent,
+} = {}) {
   if (!isGitHubConfigured(appState.githubConfig)) {
     refreshSyncIndicators();
     if (!silent) openSettingsModal();
     return;
   }
 
-  if (!navigator.onLine) {
+  const net = getNetworkProfile();
+  if (!net.online) {
     setSyncStatus('offline');
-    if (!silent) showToast('You appear to be offline. Changes are saved locally.', 'error');
+    if (!silent) showToast('Offline — changes are saved locally and will sync when connected.', 'error');
+    return;
+  }
+
+  if (!shouldAllowProgressSync({ manual })) {
+    refreshSyncIndicators();
     return;
   }
 
   if (appState.syncStatus === 'syncing') return;
+  if (appState.debouncedSyncTimer) {
+    clearTimeout(appState.debouncedSyncTimer);
+    appState.debouncedSyncTimer = null;
+  }
+
+  appState.lastSyncAttemptMs = Date.now();
   setSyncStatus('syncing');
 
   try {
     let importedDecksCount = 0;
+    let uploadedDecksCount = 0;
+    const allowHeavy = shouldTransferHeavyDecks({ forceHeavy });
 
-    // 1. Auto-load any new or updated .apkg files from /decks
-    if (pullDecks) {
-      const repoFiles = await listRepoDecks(appState.githubConfig);
-      for (const fileMeta of repoFiles) {
-        const cachedSha = appState.syncedRepoFiles[fileMeta.name];
-        if (cachedSha && cachedSha === fileMeta.sha) {
-          continue; // Already cached locally in IndexedDB
+    // 1. Heavy .apkg transfers (Wi-Fi / Broadband or explicit user override only)
+    if (allowHeavy) {
+      appState.deferredDecksOnCellular = false;
+
+      // 1a. Flush any .apkg uploads queued while offline or on cellular
+      const pendingUploads = await db.getAll('pendingUploads').catch(() => []);
+      for (const item of pendingUploads) {
+        if (!item || !item.name || !item.buffer) continue;
+        showImportProgress(50, `Uploading queued deck ${item.name} to GitHub...`);
+        const uploaded = await uploadApkgToRepo(appState.githubConfig, item.name, item.buffer);
+        if (uploaded.sha) {
+          appState.syncedRepoFiles[uploaded.name] = uploaded.sha;
+          await db.setMeta('syncedRepoFiles', appState.syncedRepoFiles);
         }
+        await db.delete('pendingUploads', item.name);
+        uploadedDecksCount += 1;
+      }
 
-        showImportProgress(15, `Downloading ${fileMeta.name} from GitHub...`);
-        const buffer = await downloadRepoDeck(appState.githubConfig, fileMeta);
-        const { decks, cards, mediaEntries } = await parseApkg(
-          buffer,
-          fileMeta.name,
-          (pct, label) => showImportProgress(pct, label)
-        );
+      // 1b. Auto-load any new or updated .apkg files from /decks
+      if (pullDecks) {
+        const repoFiles = await listRepoDecks(appState.githubConfig);
+        for (const fileMeta of repoFiles) {
+          const cachedSha = appState.syncedRepoFiles[fileMeta.name];
+          if (cachedSha && cachedSha === fileMeta.sha) {
+            continue; // Already cached locally in IndexedDB
+          }
 
-        await db.putMany('decks', decks);
-        await db.putMany('cards', cards);
-        await db.putMany('media', mediaEntries);
+          showImportProgress(15, `Downloading ${fileMeta.name} from GitHub...`);
+          const buffer = await downloadRepoDeck(appState.githubConfig, fileMeta);
+          const { decks, cards, mediaEntries } = await parseApkg(
+            buffer,
+            fileMeta.name,
+            (pct, label) => showImportProgress(pct, label)
+          );
 
-        appState.syncedRepoFiles[fileMeta.name] = fileMeta.sha;
-        await db.setMeta('syncedRepoFiles', appState.syncedRepoFiles);
-        importedDecksCount += decks.length;
+          await db.putMany('decks', decks);
+          await db.putMany('cards', cards);
+          await db.putMany('media', mediaEntries);
+
+          appState.syncedRepoFiles[fileMeta.name] = fileMeta.sha;
+          await db.setMeta('syncedRepoFiles', appState.syncedRepoFiles);
+          importedDecksCount += decks.length;
+        }
       }
       hideImportProgress();
+    } else if (pullDecks) {
+      // On Cellular in Smart mode: skip heavy .apkg downloads & uploads to preserve mobile data
+      appState.deferredDecksOnCellular = true;
     }
 
-    // 2. Fetch, timestamp-merge, and push progress.json
-    const remote = await fetchRemoteProgress(appState.githubConfig);
+    // 2. Lightweight progress.json sync with ETag (304 Not Modified transfers 0 bytes when unchanged)
+    const timeoutMs = net.tier === 'cellular' ? 22000 : 30000;
+    const useConditionalEtag = !appState.hasUnsyncedProgress ? appState.remoteProgressEtag : null;
+    const remote = await fetchRemoteProgress(appState.githubConfig, {
+      etag: useConditionalEtag,
+      timeoutMs,
+    });
+
+    if (remote.notModified && !appState.hasUnsyncedProgress) {
+      // Zero bytes downloaded & zero bytes uploaded — already in sync with desktop!
+      appState.lastSyncedAt = new Date().toISOString();
+      await db.setMeta('lastSyncedAt', appState.lastSyncedAt);
+      if (uploadedDecksCount > 0 || importedDecksCount > 0) {
+        await loadStateFromDB();
+      }
+      setSyncStatus('synced');
+      if (appState.view === 'home') {
+        renderHome();
+      } else if (appState.view === 'quiz' && !appState.quiz.active && !appState.quiz.finished) {
+        renderQuizView();
+      }
+
+      if (!silent) {
+        const msg =
+          net.tier === 'cellular' && !allowHeavy
+            ? 'Progress up to date (low-data cellular mode; decks wait for Wi-Fi)'
+            : 'Already up to date with GitHub';
+        showToast(msg, 'success');
+      }
+      return;
+    }
+
     const localPayload = buildLocalProgressPayload();
     const merged = mergeProgressPayloads(localPayload, remote.data);
 
-    const { merged: finalMerged } = await pushProgressToRepo(
-      appState.githubConfig,
-      merged,
-      remote.sha
-    );
+    // Push back to GitHub if we have local changes or remote file didn't exist yet
+    const needsPush = appState.hasUnsyncedProgress || !remote.data || !remote.sha;
+    let finalMerged = merged;
+
+    if (needsPush) {
+      const pushRes = await pushProgressToRepo(appState.githubConfig, merged, remote.sha, {
+        timeoutMs,
+      });
+      finalMerged = pushRes.merged;
+      // Clear ETag so next conditional check gets the new server ETag cleanly
+      appState.remoteProgressEtag = null;
+      await db.setMeta('remoteProgressEtag', null);
+    } else if (remote.etag) {
+      appState.remoteProgressEtag = remote.etag;
+      await db.setMeta('remoteProgressEtag', remote.etag);
+    }
 
     await applyMergedProgressPayload(finalMerged);
 
+    appState.hasUnsyncedProgress = false;
     appState.lastSyncedAt = new Date().toISOString();
-    await db.setMeta('lastSyncedAt', appState.lastSyncedAt);
+    await Promise.all([
+      db.setMeta('hasUnsyncedProgress', false),
+      db.setMeta('lastSyncedAt', appState.lastSyncedAt),
+    ]);
 
     setSyncStatus('synced');
     renderSectionNav();
+    refreshQuickRevisionAside();
     if (appState.view === 'home') {
       renderHome();
+    } else if (appState.view === 'quiz' && !appState.quiz.active && !appState.quiz.finished) {
+      renderQuizView();
     }
 
     if (!silent) {
-      const msg =
-        importedDecksCount > 0
-          ? `Synced progress & loaded ${importedDecksCount} new ${importedDecksCount === 1 ? 'deck' : 'decks'} from GitHub`
-          : 'Synced progress with GitHub';
-      showToast(msg, 'success');
-    } else if (importedDecksCount > 0) {
-      showToast(`Auto-loaded ${importedDecksCount} ${importedDecksCount === 1 ? 'deck' : 'decks'} from GitHub /decks`, 'success');
+      const parts = [];
+      if (importedDecksCount > 0) {
+        parts.push(`loaded ${importedDecksCount} ${importedDecksCount === 1 ? 'deck' : 'decks'}`);
+      }
+      if (uploadedDecksCount > 0) {
+        parts.push(`uploaded ${uploadedDecksCount} queued ${uploadedDecksCount === 1 ? 'deck' : 'decks'}`);
+      }
+      if (parts.length > 0) {
+        showToast(`Synced progress & ${parts.join(', ')}`, 'success');
+      } else if (net.tier === 'cellular' && !allowHeavy) {
+        showToast('Synced compact progress (low-data cellular mode; decks wait for Wi-Fi)', 'success');
+      } else {
+        showToast('Synced progress with GitHub', 'success');
+      }
+    } else if (importedDecksCount > 0 || uploadedDecksCount > 0) {
+      const bits = [];
+      if (importedDecksCount > 0) bits.push(`loaded ${importedDecksCount} new ${importedDecksCount === 1 ? 'deck' : 'decks'}`);
+      if (uploadedDecksCount > 0) bits.push(`uploaded ${uploadedDecksCount} queued ${uploadedDecksCount === 1 ? 'deck' : 'decks'}`);
+      showToast(`Wi-Fi sync: ${bits.join(' & ')}`, 'success');
     }
   } catch (err) {
     hideImportProgress();
-    setSyncStatus('error');
+    setSyncStatus(navigator.onLine ? 'error' : 'offline');
     if (!silent) {
-      showToast(err?.message || 'GitHub sync failed.', 'error');
+      showToast(err?.message || 'GitHub sync failed. Data remains safely cached offline.', 'error');
     }
   }
 }
@@ -1961,12 +3357,25 @@ function setSyncStatus(status) {
 
 function refreshSyncIndicators() {
   const configured = isGitHubConfigured(appState.githubConfig);
-  const online = navigator.onLine;
+  const net = getNetworkProfile();
   const trigger = dom.btnSyncHeader;
+  const queuedUploads = appState.pendingUploadNames.length;
 
   trigger.classList.remove('is-syncing', 'is-synced', 'is-error');
 
-  if (!online) {
+  // Toggle non-intrusive offline banner
+  dom.offlineBanner.classList.toggle('hidden', net.online);
+  if (!net.online) {
+    const pendingBits = [];
+    if (appState.hasUnsyncedProgress) pendingBits.push('activity pending');
+    if (queuedUploads > 0) pendingBits.push(`${queuedUploads} deck ${queuedUploads === 1 ? 'upload' : 'uploads'} queued`);
+    dom.offlineBannerText.textContent =
+      pendingBits.length > 0
+        ? `Offline mode — ${pendingBits.join(' · ')}. Will sync automatically when connected.`
+        : 'Offline mode — studying from local cache. Progress will sync automatically when connected.';
+  }
+
+  if (!net.online) {
     dom.syncStatusLabel.textContent = 'Offline';
     dom.asideSyncState.textContent = 'Offline';
     dom.asideSyncState.classList.remove('is-connected');
@@ -1981,9 +3390,13 @@ function refreshSyncIndicators() {
     dom.asideSyncState.classList.add('is-connected');
   } else if (appState.syncStatus === 'error') {
     trigger.classList.add('is-error');
-    dom.syncStatusLabel.textContent = 'Sync Error';
-    dom.asideSyncState.textContent = 'Sync error';
+    dom.syncStatusLabel.textContent = 'Retry';
+    dom.asideSyncState.textContent = 'Sync paused';
     dom.asideSyncState.classList.remove('is-connected');
+  } else if (appState.hasUnsyncedProgress || queuedUploads > 0) {
+    dom.syncStatusLabel.textContent = net.tier === 'cellular' && appState.syncPolicy === 'wifi-only' ? 'Wi-Fi Wait' : 'Pending';
+    dom.asideSyncState.textContent = 'Pending sync';
+    dom.asideSyncState.classList.add('is-connected');
   } else if (appState.syncStatus === 'synced' || appState.lastSyncedAt) {
     trigger.classList.add('is-synced');
     dom.syncStatusLabel.textContent = 'Synced';
@@ -1995,7 +3408,7 @@ function refreshSyncIndicators() {
     dom.asideSyncState.classList.add('is-connected');
   }
 
-  // Update Home Aside GitHub summary
+  // Update Home Aside GitHub summary + Smart Network Hint
   if (configured) {
     const { owner, repo, branch } = appState.githubConfig;
     const syncTime = appState.lastSyncedAt
@@ -2004,11 +3417,50 @@ function refreshSyncIndicators() {
     dom.asideRepoInfo.textContent = `${owner}/${repo} (${branch}) — ${syncTime}`;
     dom.btnAsideConnect.textContent = 'Settings';
     dom.btnAsideSync.classList.remove('hidden');
+
+    const hintParts = [net.label];
+    if (!net.online) {
+      hintParts.push('Changes queued locally');
+    } else if (appState.syncPolicy === 'wifi-only' && net.tier !== 'wifi') {
+      hintParts.push('Wi-Fi only mode (0 cellular data)');
+    } else if (appState.syncPolicy === 'auto' && net.tier === 'cellular') {
+      hintParts.push('Low-data progress only; .apkg waits for Wi-Fi');
+    } else {
+      hintParts.push('Full deck & progress sync');
+    }
+    if (queuedUploads > 0) {
+      hintParts.push(`${queuedUploads} deck ${queuedUploads === 1 ? 'upload' : 'uploads'} waiting for Wi-Fi`);
+    }
+    dom.asideNetworkHint.textContent = hintParts.join(' · ');
+    dom.asideNetworkHint.classList.remove('hidden');
+
+    // Offer one-tap override if user wants to transfer large decks over cellular right now
+    const showForceDeckBtn =
+      net.online &&
+      !shouldTransferHeavyDecks({ forceHeavy: false }) &&
+      (appState.deferredDecksOnCellular || queuedUploads > 0);
+    dom.btnAsideSyncFull.classList.toggle('hidden', !showForceDeckBtn);
   } else {
     dom.asideRepoInfo.innerHTML =
       'Connect a GitHub repository to auto-load <code>/decks/*.apkg</code>, commit uploads, and sync <code>progress.json</code> across devices.';
+    dom.asideNetworkHint.textContent = '';
+    dom.asideNetworkHint.classList.add('hidden');
     dom.btnAsideConnect.textContent = 'Connect GitHub';
     dom.btnAsideSync.classList.add('hidden');
+    dom.btnAsideSyncFull.classList.add('hidden');
+  }
+
+  // Keep Settings live summary fresh when modal is open
+  if (dom.settingsNetworkSummary) {
+    const modeDesc =
+      appState.syncPolicy === 'wifi-only'
+        ? 'Wi-Fi Only: uses 0 cellular data and syncs automatically as soon as Wi-Fi connects.'
+        : appState.syncPolicy === 'always-full'
+          ? 'Always Full: syncs both progress and .apkg decks over cellular and Wi-Fi.'
+          : 'Smart: syncs tiny progress updates on cellular (0 bytes if unchanged) and waits for Wi-Fi before downloading or uploading large .apkg decks.';
+    const queueNote =
+      queuedUploads > 0 ? ` (${queuedUploads} queued ${queuedUploads === 1 ? 'deck' : 'decks'} waiting for Wi-Fi.)` : '';
+    dom.settingsNetworkSummary.textContent = `Current network: ${net.label}. ${modeDesc}${queueNote}`;
   }
 }
 
@@ -2058,6 +3510,11 @@ function openSettingsModal() {
     ? `Connected to ${cfg.owner}/${cfg.repo}`
     : 'Stored locally in browser';
   dom.githubTestFeedback.classList.add('hidden');
+
+  dom.selectSyncPolicy.value = appState.syncPolicy;
+  dom.installGuideBox.classList.add('hidden');
+  refreshInstallUI();
+  refreshSyncIndicators();
 
   dom.inputGlobalNewLimit.value = String(appState.settings.dailyNewLimit ?? 50);
   dom.toggleSwipe.setAttribute('aria-checked', String(Boolean(appState.settings.swipeEnabled)));
@@ -2238,9 +3695,13 @@ function showSectionFeedback(message, tone = 'neutral') {
 async function persistSettings() {
   appState.settings.updatedAt = new Date().toISOString();
   await db.setMeta('settings', appState.settings);
+  await markProgressDirty({ scheduleBatch: true });
   renderSectionNav();
+  refreshQuickRevisionAside();
   if (appState.view === 'home') {
     renderHome();
+  } else if (appState.view === 'quiz' && !appState.quiz.active && !appState.quiz.finished) {
+    renderQuizView();
   }
 }
 
@@ -2249,14 +3710,19 @@ async function persistSettings() {
 // ============================================================================
 
 function bindEvents() {
-  // Topbar navigation & theme
+  // Topbar navigation, search, install & theme
   dom.btnBrandHome.addEventListener('click', () => {
     selectSection('recent-activity');
   });
 
+  dom.btnOpenSearch.addEventListener('click', () => openSearchModal({ filter: 'all' }));
+  dom.btnInstallHeader.addEventListener('click', () => handleInstallClick({ fromSettings: false }));
+  dom.btnAsideInstall.addEventListener('click', () => handleInstallClick({ fromSettings: false }));
+  dom.btnSettingsInstall.addEventListener('click', () => handleInstallClick({ fromSettings: true }));
+
   dom.btnSyncHeader.addEventListener('click', () => {
     if (isGitHubConfigured(appState.githubConfig)) {
-      syncWithGitHub({ silent: false, pullDecks: true });
+      syncWithGitHub({ silent: false, pullDecks: true, manual: true });
     } else {
       openSettingsModal();
     }
@@ -2267,6 +3733,135 @@ function bindEvents() {
   });
 
   dom.btnOpenSettings.addEventListener('click', openSettingsModal);
+
+  // Subject section shortcut to Quiz Mode
+  dom.btnQuizSection.addEventListener('click', () => {
+    const scope =
+      appState.activeSection && appState.activeSection !== 'recent-activity' && appState.activeSection !== 'quiz'
+        ? appState.activeSection
+        : 'full-review';
+    selectSection('quiz', { quizScope: scope });
+  });
+
+  // Home Aside Quick Revision (Flagged / Weak / Search)
+  dom.btnAsideFlagged.addEventListener('click', () =>
+    openSearchModal({ filter: 'flagged', section: 'all' })
+  );
+  dom.btnAsideWeak.addEventListener('click', () =>
+    openSearchModal({ filter: 'weak', section: 'all' })
+  );
+  dom.btnAsideSearch.addEventListener('click', () =>
+    openSearchModal({ filter: 'all', section: 'all' })
+  );
+
+  // Quiz Mode Controls
+  document.querySelectorAll('button[data-quiz-pool]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const pool = btn.getAttribute('data-quiz-pool');
+      if (['studied', 'weak', 'flagged', 'all'].includes(pool)) {
+        appState.quiz.pool = pool;
+        renderQuizSetup(getQuizScopes());
+      }
+    });
+  });
+
+  dom.btnStartQuiz.addEventListener('click', () => startQuizSession());
+
+  dom.btnQuizStudyDrill.addEventListener('click', () => {
+    const summary = computeQuizPoolSummary({
+      allCards: appState.allCards,
+      sections: appState.settings.sections,
+      getDeckSectionId,
+      progressMap: appState.progressMap,
+      reviewLogs: appState.reviewLogs,
+      isFlaggedFn: isCardFlagged,
+      scope: appState.quiz.scope,
+      pool: appState.quiz.pool,
+      countPerSubject: appState.quiz.countPerSubject,
+    });
+    const cards = [];
+    for (const row of summary.rows) {
+      if (row.willPick > 0) {
+        cards.push(...row.eligibleCards.slice(0, row.willPick));
+      }
+    }
+    const scopes = getQuizScopes();
+    const scopeLabel = scopes.find((s) => s.id === appState.quiz.scope)?.name || 'Quiz';
+    startCustomStudySession(`${scopeLabel} Drill`, cards);
+  });
+
+  dom.btnQuizSwitchAll.addEventListener('click', () => {
+    appState.quiz.pool = 'all';
+    renderQuizSetup(getQuizScopes());
+  });
+
+  dom.btnQuizQuit.addEventListener('click', exitActiveQuiz);
+  dom.btnQuizNext.addEventListener('click', advanceQuizQuestion);
+
+  dom.btnQuizFlag.addEventListener('click', async () => {
+    const q = appState.quiz.questions[appState.quiz.index];
+    if (!q) return;
+    const flagged = await toggleCardFlag(q.cardId);
+    updateFlagButtonState(dom.btnQuizFlag, flagged);
+  });
+
+  dom.btnQuizRetryMissed.addEventListener('click', () => {
+    const missedCards = appState.quiz.missed.map((m) => m.card).filter(Boolean);
+    if (missedCards.length > 0) {
+      startQuizSession({ explicitCards: missedCards, label: 'Missed Retry' });
+    }
+  });
+
+  dom.btnQuizFlagMissed.addEventListener('click', async () => {
+    const ids = appState.quiz.missed.map((m) => m.cardId).filter(Boolean);
+    const added = await setCardsFlagged(ids, true);
+    renderQuizResults();
+    showToast(
+      added > 0
+        ? `Flagged ${added} missed ${added === 1 ? 'card' : 'cards'} for revision`
+        : 'All missed cards are already flagged',
+      'success'
+    );
+  });
+
+  dom.btnQuizNew.addEventListener('click', exitActiveQuiz);
+
+  // Offline Card Search & Bookmark Modal Controls
+  dom.btnCloseSearch.addEventListener('click', closeSearchModal);
+  dom.modalSearch.addEventListener('click', (e) => {
+    if (e.target === dom.modalSearch) closeSearchModal();
+  });
+
+  dom.inputCardSearch.addEventListener('input', () => {
+    appState.search.query = dom.inputCardSearch.value;
+    renderSearchResults();
+  });
+
+  document.querySelectorAll('button[data-search-filter]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const f = btn.getAttribute('data-search-filter');
+      if (['all', 'flagged', 'weak'].includes(f)) {
+        appState.search.filter = f;
+        renderSearchResults();
+      }
+    });
+  });
+
+  dom.selectSearchSection.addEventListener('change', () => {
+    appState.search.section = dom.selectSearchSection.value || 'all';
+    renderSearchResults();
+  });
+
+  dom.btnSearchStudyFiltered.addEventListener('click', () => {
+    const cards = appState.search.matchedCards || [];
+    const labelMap = { all: 'Search Results', flagged: 'Flagged Cards', weak: 'Weak Cards' };
+    startCustomStudySession(labelMap[appState.search.filter] || 'Filtered Study', cards);
+  });
+
+  dom.btnSearchQuizFiltered.addEventListener('click', () => {
+    const cards = appState.search.matchedCards || [];
+    startQuizSession({ explicitCards: cards, label: 'Filtered Quiz' });
+  });
 
   // Home Upload & Dropzone
   const triggerFilePicker = () => {
@@ -2334,12 +3929,31 @@ function bindEvents() {
   });
 
   dom.btnAsideConnect.addEventListener('click', openSettingsModal);
-  dom.btnAsideSync.addEventListener('click', () => syncWithGitHub({ silent: false, pullDecks: true }));
+  dom.btnAsideSync.addEventListener('click', () =>
+    syncWithGitHub({ silent: false, pullDecks: true, manual: true })
+  );
+  dom.btnAsideSyncFull.addEventListener('click', () =>
+    syncWithGitHub({ silent: false, pullDecks: true, forceHeavy: true, manual: true })
+  );
+
+  dom.selectSyncPolicy.addEventListener('change', () => {
+    saveSyncPolicy(dom.selectSyncPolicy.value);
+    showToast('Updated mobile sync data mode');
+    if (isGitHubConfigured(appState.githubConfig) && shouldAllowProgressSync({ manual: false })) {
+      syncWithGitHub({ silent: true, pullDecks: true, manual: false });
+    }
+  });
 
   // Study View Controls
   dom.btnStudyBack.addEventListener('click', exitStudySession);
   dom.btnCompleteHome.addEventListener('click', exitStudySession);
   dom.btnStudyUndo.addEventListener('click', undoLastRating);
+  dom.btnStudyFlag.addEventListener('click', async () => {
+    const card = appState.session.currentCard;
+    if (!card) return;
+    const flagged = await toggleCardFlag(card.id);
+    updateFlagButtonState(dom.btnStudyFlag, flagged);
+  });
   dom.btnShowAnswer.addEventListener('click', revealAnswer);
 
   dom.btnStudyExtraNew.addEventListener('click', async () => {
@@ -2571,19 +4185,58 @@ function bindEvents() {
     await addCustomSection(dom.inputNewSectionName.value);
   });
 
-  // Online / Offline listeners
-  window.addEventListener('online', () => {
+  // Smart Online / Offline, Wi-Fi <-> Cellular Transition & App Resume/Background Sync
+  const handleConnectivityChange = () => {
     refreshSyncIndicators();
-    if (isGitHubConfigured(appState.githubConfig)) {
-      syncWithGitHub({ silent: true, pullDecks: false });
-    }
-  });
+    if (!isGitHubConfigured(appState.githubConfig)) return;
+    if (!shouldAllowProgressSync({ manual: false })) return;
+
+    const allowHeavy = shouldTransferHeavyDecks({ forceHeavy: false });
+    // On Wi-Fi: pull new decks & push queued uploads + progress; on Cellular: lightweight progress only
+    syncWithGitHub({ silent: true, pullDecks: allowHeavy, manual: false });
+  };
+
+  window.addEventListener('online', handleConnectivityChange);
   window.addEventListener('offline', refreshSyncIndicators);
 
-  // Global Keyboard Shortcuts (PC-friendly Study Controls)
+  const navAny = /** @type {any} */ (navigator);
+  const conn = navAny.connection || navAny.mozConnection || navAny.webkitConnection;
+  if (conn && typeof conn.addEventListener === 'function') {
+    conn.addEventListener('change', handleConnectivityChange);
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    if (!isGitHubConfigured(appState.githubConfig)) return;
+    if (!shouldAllowProgressSync({ manual: false })) return;
+
+    if (document.visibilityState === 'hidden') {
+      // Flush local progress right when leaving the phone/desktop tab so the other device stays current
+      if (appState.hasUnsyncedProgress) {
+        syncWithGitHub({ silent: true, pullDecks: false, manual: false });
+      }
+      return;
+    }
+
+    // Returning to app: check for updates from other device (ETag 304 = 0 bytes if nothing changed!)
+    const net = getNetworkProfile();
+    const minIntervalMs = net.tier === 'cellular' ? 5 * 60 * 1000 : 2 * 60 * 1000;
+    if (Date.now() - appState.lastSyncAttemptMs >= minIntervalMs || appState.hasUnsyncedProgress) {
+      syncWithGitHub({
+        silent: true,
+        pullDecks: shouldTransferHeavyDecks({ forceHeavy: false }),
+        manual: false,
+      });
+    }
+  });
+
+  // Global Keyboard Shortcuts (PC-friendly Study, Quiz & Search Controls)
   document.addEventListener('keydown', (e) => {
     // Close modals on Escape
     if (e.key === 'Escape') {
+      if (!dom.modalSearch.classList.contains('hidden')) {
+        closeSearchModal();
+        return;
+      }
       if (!dom.modalSettings.classList.contains('hidden')) {
         closeSettingsModal();
         return;
@@ -2594,13 +4247,57 @@ function bindEvents() {
       }
     }
 
+    // Ctrl/Cmd + K opens Offline Card Search from anywhere outside Settings/Deck modals
+    if ((e.ctrlKey || e.metaKey) && (e.key === 'k' || e.key === 'K')) {
+      if (
+        dom.modalSettings.classList.contains('hidden') &&
+        dom.modalDeck.classList.contains('hidden')
+      ) {
+        e.preventDefault();
+        openSearchModal();
+        return;
+      }
+    }
+
     // Ignore shortcuts when typing in inputs or when a modal is open
     const activeTag = document.activeElement?.tagName;
     if (activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT') return;
     if (
       !dom.modalSettings.classList.contains('hidden') ||
-      !dom.modalDeck.classList.contains('hidden')
+      !dom.modalDeck.classList.contains('hidden') ||
+      !dom.modalSearch.classList.contains('hidden')
     ) {
+      return;
+    }
+
+    // Quick Search shortcut `/`
+    if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault();
+      openSearchModal();
+      return;
+    }
+
+    // Active Quiz Mode keyboard controls (1-4 answer, Enter/Space next, F flag)
+    if (appState.view === 'quiz' && appState.quiz.active) {
+      if (!appState.quiz.answered && ['1', '2', '3', '4'].includes(e.key)) {
+        e.preventDefault();
+        handleQuizOptionSelect(Number(e.key) - 1);
+        return;
+      }
+      if (appState.quiz.answered && (e.key === 'Enter' || e.key === ' ')) {
+        e.preventDefault();
+        advanceQuizQuestion();
+        return;
+      }
+      if (e.key === 'f' || e.key === 'F') {
+        const q = appState.quiz.questions[appState.quiz.index];
+        if (q) {
+          e.preventDefault();
+          toggleCardFlag(q.cardId).then((flagged) =>
+            updateFlagButtonState(dom.btnQuizFlag, flagged)
+          );
+        }
+      }
       return;
     }
 
@@ -2615,6 +4312,16 @@ function bindEvents() {
     if (appState.session.revealed && ['1', '2', '3', '4'].includes(e.key)) {
       e.preventDefault();
       submitRating(Number(e.key));
+      return;
+    }
+
+    if (e.key === 'f' || e.key === 'F') {
+      if (appState.session.currentCard) {
+        e.preventDefault();
+        toggleCardFlag(appState.session.currentCard.id).then((flagged) =>
+          updateFlagButtonState(dom.btnStudyFlag, flagged)
+        );
+      }
       return;
     }
 

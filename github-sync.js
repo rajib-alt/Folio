@@ -183,6 +183,7 @@ export async function downloadRepoDeck(config, deckFile) {
 
   const rawResp = await githubFetch(url, config, {
     headers: { Accept: 'application/vnd.github.raw+json' },
+    timeoutMs: 90000,
   });
 
   if (rawResp.ok) {
@@ -192,7 +193,7 @@ export async function downloadRepoDeck(config, deckFile) {
   // Fallback for >1MB files using Git Data Blobs API (supports up to 100MB)
   if (deckFile.sha) {
     const blobUrl = `${GITHUB_API_BASE}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/blobs/${encodeURIComponent(deckFile.sha)}`;
-    const blobResp = await githubFetch(blobUrl, config);
+    const blobResp = await githubFetch(blobUrl, config, { timeoutMs: 90000 });
     if (blobResp.ok) {
       const blobJson = await blobResp.json();
       if (blobJson && typeof blobJson.content === 'string') {
@@ -238,6 +239,7 @@ export async function uploadApkgToRepo(config, fileName, arrayBuffer) {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
+    timeoutMs: 90000,
   });
 
   if (!putResp.ok) {
@@ -254,24 +256,34 @@ export async function uploadApkgToRepo(config, fileName, arrayBuffer) {
 
 /**
  * Fetches progress.json from the root of the repository.
- * Returns { data: object|null, sha: string|null }.
+ * Supports conditional If-None-Match (ETag) so idle checks on cellular transfer 0 bytes (304).
+ * Returns { data: object|null, sha: string|null, etag: string|null, notModified: boolean }.
  */
-export async function fetchRemoteProgress(config) {
+export async function fetchRemoteProgress(config, { etag = null, timeoutMs = 25000 } = {}) {
   assertConfigured(config);
   const { owner, repo, branch } = config;
   const url = `${GITHUB_API_BASE}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/progress.json?ref=${encodeURIComponent(branch)}`;
-  const resp = await githubFetch(url, config);
+  const extraHeaders = {};
+  if (etag) {
+    extraHeaders['If-None-Match'] = etag;
+  }
 
+  const resp = await githubFetch(url, config, { headers: extraHeaders, timeoutMs });
+
+  if (resp.status === 304) {
+    return { data: null, sha: null, etag: resp.headers.get('etag') || etag, notModified: true };
+  }
   if (resp.status === 404) {
-    return { data: null, sha: null };
+    return { data: null, sha: null, etag: null, notModified: false };
   }
   if (!resp.ok) {
     throw new Error(await extractApiError(resp, 'Failed to read progress.json from GitHub.'));
   }
 
+  const nextEtag = resp.headers.get('etag') || null;
   const json = await resp.json();
   if (!json || typeof json.content !== 'string') {
-    return { data: null, sha: json?.sha || null };
+    return { data: null, sha: json?.sha || null, etag: nextEtag, notModified: false };
   }
 
   const decodedText = new TextDecoder().decode(base64ToUint8Array(json.content));
@@ -282,19 +294,21 @@ export async function fetchRemoteProgress(config) {
     parsed = null;
   }
 
-  return { data: parsed, sha: json.sha || null };
+  return { data: parsed, sha: json.sha || null, etag: nextEtag, notModified: false };
 }
 
 /**
- * Commits progress.json to the root of the repository, retrying once with re-merge on 409 conflict.
+ * Commits minified progress.json to the root of the repository (~50% smaller for cellular data),
+ * retrying once with re-merge on 409/422 conflict.
  */
-export async function pushProgressToRepo(config, localPayload, existingSha = null) {
+export async function pushProgressToRepo(config, localPayload, existingSha = null, { timeoutMs = 30000 } = {}) {
   assertConfigured(config);
   const { owner, repo, branch } = config;
   const url = `${GITHUB_API_BASE}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/progress.json`;
 
   const attemptPut = async (payload, sha) => {
-    const serialized = JSON.stringify(payload, null, 2);
+    // Minified JSON significantly reduces upload & download data on cellular connections
+    const serialized = JSON.stringify(payload);
     const bytes = new TextEncoder().encode(serialized);
     const body = {
       message: `Sync study progress (${new Date().toISOString().slice(0, 16).replace('T', ' ')} UTC)`,
@@ -309,6 +323,7 @@ export async function pushProgressToRepo(config, localPayload, existingSha = nul
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
+      timeoutMs,
     });
   };
 
@@ -316,7 +331,7 @@ export async function pushProgressToRepo(config, localPayload, existingSha = nul
 
   // Handle concurrent device sync conflict cleanly via timestamp merge + single retry
   if (resp.status === 409 || resp.status === 422) {
-    const latest = await fetchRemoteProgress(config);
+    const latest = await fetchRemoteProgress(config, { timeoutMs });
     const merged = mergeProgressPayloads(localPayload, latest.data);
     resp = await attemptPut(merged, latest.sha);
     if (resp.ok) {
@@ -434,6 +449,25 @@ export function mergeProgressPayloads(localData, remoteData) {
     ...(primarySettings.deckMeta || {}),
   };
 
+  // Merge flagged/bookmarked cards by latest timestamp so flags sync accurately across phone & desktop
+  const mergedFlaggedCards = {};
+  const rawPrimaryFlags = primarySettings.flaggedCards || {};
+  const rawSecondaryFlags = secondarySettings.flaggedCards || {};
+  const allFlagIds = new Set([...Object.keys(rawSecondaryFlags), ...Object.keys(rawPrimaryFlags)]);
+  for (const cid of allFlagIds) {
+    const a = normalizeFlagEntry(rawPrimaryFlags[cid]);
+    const b = normalizeFlagEntry(rawSecondaryFlags[cid]);
+    let winner = a;
+    if (!a) {
+      winner = b;
+    } else if (b && b.ts > a.ts) {
+      winner = b;
+    }
+    if (winner && (winner.flagged || winner.ts > 0)) {
+      mergedFlaggedCards[cid] = { flagged: winner.flagged, updatedAt: winner.updatedAt };
+    }
+  }
+
   const mergedSettings = {
     dailyNewLimit: Number.isFinite(primarySettings.dailyNewLimit)
       ? primarySettings.dailyNewLimit
@@ -444,6 +478,7 @@ export function mergeProgressPayloads(localData, remoteData) {
     },
     ...(mergedSections ? { sections: mergedSections } : {}),
     deckMeta: mergedDeckMeta,
+    flaggedCards: mergedFlaggedCards,
     swipeEnabled:
       typeof primarySettings.swipeEnabled === 'boolean' ? primarySettings.swipeEnabled : true,
     autoPlayAudio:
@@ -464,6 +499,19 @@ export function mergeProgressPayloads(localData, remoteData) {
 
 // --- Internal Helpers ---
 
+function normalizeFlagEntry(val) {
+  if (val === undefined || val === null) return null;
+  if (typeof val === 'boolean') {
+    return { flagged: val, updatedAt: new Date(0).toISOString(), ts: 0 };
+  }
+  if (typeof val === 'object') {
+    const updatedAt = typeof val.updatedAt === 'string' ? val.updatedAt : new Date(0).toISOString();
+    const ts = Date.parse(updatedAt) || 0;
+    return { flagged: Boolean(val.flagged), updatedAt, ts };
+  }
+  return null;
+}
+
 function normalizePayload(raw) {
   if (!raw || typeof raw !== 'object') {
     return {
@@ -473,6 +521,7 @@ function normalizePayload(raw) {
         dailyNewLimit: 50,
         perDeckLimits: {},
         deckMeta: {},
+        flaggedCards: {},
         swipeEnabled: true,
         autoPlayAudio: true,
         updatedAt: new Date(0).toISOString(),
@@ -510,18 +559,35 @@ function assertConfigured(config) {
 }
 
 async function githubFetch(url, config, options = {}) {
+  const { timeoutMs = 25000, headers: customHeaders = {}, ...restOptions } = options;
   const headers = {
     Accept: 'application/vnd.github+json',
     Authorization: `Bearer ${config.token}`,
     'X-GitHub-Api-Version': '2022-11-28',
-    ...(options.headers || {}),
+    ...customHeaders,
   };
 
-  return fetch(url, {
-    ...options,
-    headers,
-    cache: 'no-store',
-  });
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  let timer = null;
+  if (controller && timeoutMs > 0) {
+    timer = setTimeout(() => controller.abort(), timeoutMs);
+  }
+
+  try {
+    return await fetch(url, {
+      ...restOptions,
+      headers,
+      cache: 'no-store',
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+  } catch (err) {
+    if (err && err.name === 'AbortError') {
+      throw new Error('Connection timed out on a weak network. Changes remain saved offline.');
+    }
+    throw err;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 async function extractApiError(resp, fallback) {

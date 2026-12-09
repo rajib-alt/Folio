@@ -16,6 +16,13 @@
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="theme-color" content="#141210" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="Folio" />
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <link rel="icon" type="image/svg+xml" href="./icons/icon.svg" />
+    <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png" />
 
     <!-- Prevent theme flash before stylesheet paints -->
     <script>
@@ -63,6 +70,34 @@
 
           <div class="topbar-actions">
             <button
+              id="btn-install-header"
+              class="action-ghost install-trigger hidden"
+              type="button"
+              aria-label="Install Folio app"
+              title="Install app for offline use"
+            >
+              <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                <polyline points="7 10 12 15 17 10" />
+                <line x1="12" y1="15" x2="12" y2="3" />
+              </svg>
+              <span class="install-label">Install</span>
+            </button>
+
+            <button
+              id="btn-open-search"
+              class="icon-btn"
+              type="button"
+              aria-label="Search and flagged cards"
+              title="Search cards (/)"
+            >
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="11" cy="11" r="7" />
+                <path d="m20 20-3.5-3.5" />
+              </svg>
+            </button>
+
+            <button
               id="btn-sync-header"
               class="action-ghost sync-trigger"
               type="button"
@@ -109,6 +144,12 @@
         </div>
         <nav id="section-nav-mobile" class="section-nav-mobile" aria-label="Sections"></nav>
       </header>
+
+      <!-- Subtle Offline Connectivity Banner (only visible when offline) -->
+      <div id="offline-banner" class="offline-banner hidden" role="status" aria-live="polite">
+        <span class="offline-dot" aria-hidden="true"></span>
+        <span id="offline-banner-text">Offline mode — studying from local cache. Progress will sync automatically when connected.</span>
+      </div>
 
       <!-- HOME / LANDING VIEW (Recent Activity + All Decks, or Subject Section) -->
       <main id="view-home" class="view view-home" aria-label="Recent Activity and Deck Library">
@@ -169,6 +210,9 @@
               </div>
 
               <div class="section-actions">
+                <button id="btn-quiz-section" class="btn-secondary hidden" type="button">
+                  Quiz Section
+                </button>
                 <input
                   id="apkg-file-input"
                   class="sr-only"
@@ -261,9 +305,33 @@
               <p id="aside-repo-info" class="aside-copy">
                 Connect a GitHub repository to auto-load <code>/decks/*.apkg</code>, commit uploads, and sync <code>progress.json</code> across devices.
               </p>
+              <p id="aside-network-hint" class="meta-line aside-network-hint"></p>
               <div class="aside-actions">
                 <button id="btn-aside-connect" class="btn-secondary" type="button">Connect GitHub</button>
                 <button id="btn-aside-sync" class="btn-secondary hidden" type="button">Sync Now</button>
+                <button id="btn-aside-sync-full" class="btn-secondary hidden" type="button">Sync Decks Now</button>
+              </div>
+            </section>
+
+            <section id="aside-install-block" class="aside-block">
+              <h2 class="aside-heading">Offline Phone App</h2>
+              <p id="aside-install-note" class="aside-copy">
+                Install Folio on your Android home screen for full offline study and automatic low-data cellular sync.
+              </p>
+              <div class="aside-actions">
+                <button id="btn-aside-install" class="btn-secondary" type="button">Install App</button>
+              </div>
+            </section>
+
+            <section class="aside-block">
+              <h2 class="aside-heading">Quick Revision</h2>
+              <p id="aside-revision-meta" class="aside-copy">
+                Bookmark tricky facts or drill cards you recently missed.
+              </p>
+              <div class="aside-actions">
+                <button id="btn-aside-flagged" class="btn-secondary" type="button">Flagged (0)</button>
+                <button id="btn-aside-weak" class="btn-secondary" type="button">Weak Cards (0)</button>
+                <button id="btn-aside-search" class="btn-secondary" type="button">Search All</button>
               </div>
             </section>
 
@@ -275,16 +343,20 @@
                   <dd><kbd>Space</kbd> / <kbd>Enter</kbd></dd>
                 </div>
                 <div class="shortcut-row">
-                  <dt>Rate card</dt>
+                  <dt>Rate / MCQ option</dt>
                   <dd><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> <kbd>4</kbd></dd>
                 </div>
                 <div class="shortcut-row">
-                  <dt>Replay audio</dt>
-                  <dd><kbd>R</kbd></dd>
+                  <dt>Flag card</dt>
+                  <dd><kbd>F</kbd></dd>
                 </div>
                 <div class="shortcut-row">
-                  <dt>Undo rating</dt>
-                  <dd><kbd>Z</kbd></dd>
+                  <dt>Search cards</dt>
+                  <dd><kbd>/</kbd></dd>
+                </div>
+                <div class="shortcut-row">
+                  <dt>Replay / Undo</dt>
+                  <dd><kbd>R</kbd> / <kbd>Z</kbd></dd>
                 </div>
               </dl>
             </section>
@@ -312,6 +384,155 @@
         </section>
       </main>
 
+      <!-- QUIZ MODE VIEW (MCQ Exam Practice: Full Review & Per-Subject Tabs) -->
+      <main id="view-quiz" class="view view-quiz hidden" aria-label="Quiz Mode">
+        <div class="quiz-shell">
+          <div id="quiz-header-block" class="section-header quiz-header">
+            <div>
+              <h1 class="page-title">Quiz Mode</h1>
+              <p id="quiz-subtitle" class="meta-line">Multiple-choice practice drawn from what you have studied</p>
+            </div>
+          </div>
+
+          <!-- Per-Subject & Full Review Tabs -->
+          <div id="quiz-scope-tabs" class="quiz-scope-tabs" role="tablist" aria-label="Quiz subject scope"></div>
+
+          <!-- QUIZ SETUP PANEL -->
+          <section id="quiz-setup" class="quiz-setup-panel" aria-label="Quiz Configuration">
+            <div class="quiz-setup-grid">
+              <div class="quiz-setup-controls">
+                <div class="quiz-control-block">
+                  <span class="field-label">Question Pool</span>
+                  <div class="segmented" role="group" aria-label="Question pool filter">
+                    <button class="segmented-btn active" type="button" data-quiz-pool="studied">Studied Only</button>
+                    <button class="segmented-btn" type="button" data-quiz-pool="weak">Weak / Missed</button>
+                    <button class="segmented-btn" type="button" data-quiz-pool="flagged">Flagged</button>
+                    <button class="segmented-btn" type="button" data-quiz-pool="all">All Cards</button>
+                  </div>
+                </div>
+
+                <div class="quiz-control-block">
+                  <span id="quiz-count-label" class="field-label">Questions per Subject</span>
+                  <div id="quiz-count-group" class="segmented" role="group" aria-label="Questions count">
+                    <button class="segmented-btn" type="button" data-quiz-count="5">5</button>
+                    <button class="segmented-btn active" type="button" data-quiz-count="10">10</button>
+                    <button class="segmented-btn" type="button" data-quiz-count="15">15</button>
+                    <button class="segmented-btn" type="button" data-quiz-count="20">20</button>
+                  </div>
+                </div>
+
+                <p id="quiz-setup-note" class="meta-line quiz-setup-note"></p>
+
+                <div class="quiz-setup-actions">
+                  <button id="btn-start-quiz" class="btn-primary" type="button">Start MCQ Quiz</button>
+                  <button id="btn-quiz-study-drill" class="btn-secondary" type="button">Flashcard Drill</button>
+                  <button id="btn-quiz-switch-all" class="btn-secondary hidden" type="button">Include Unstudied Cards</button>
+                </div>
+              </div>
+
+              <div class="quiz-setup-breakdown">
+                <h2 id="quiz-pool-heading" class="aside-heading">Subjects Included (Up to 10 Each)</h2>
+                <div id="quiz-pool-list" class="quiz-pool-list"></div>
+              </div>
+            </div>
+          </section>
+
+          <!-- ACTIVE MCQ STAGE -->
+          <section id="quiz-stage" class="quiz-stage hidden" aria-label="Active Quiz">
+            <div class="study-progress-track quiz-progress-track" aria-hidden="true">
+              <div id="quiz-progress-fill" class="study-progress-fill" style="width: 0%"></div>
+            </div>
+
+            <div class="quiz-topbar">
+              <button id="btn-quiz-quit" class="action-ghost" type="button">
+                <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="m15 18-6-6 6-6" />
+                </svg>
+                <span>Exit</span>
+              </button>
+
+              <div class="quiz-topbar-meta">
+                <span id="quiz-counter" class="mono-num quiz-counter">1 / 10</span>
+                <span class="meta-sep" aria-hidden="true">·</span>
+                <span id="quiz-question-subject" class="quiz-subject-label">Bangla</span>
+                <span class="meta-sep" aria-hidden="true">·</span>
+                <span id="quiz-live-score" class="mono-num quiz-live-score">0 correct</span>
+              </div>
+
+              <button
+                id="btn-quiz-flag"
+                class="icon-btn flag-btn"
+                type="button"
+                aria-pressed="false"
+                aria-label="Flag question for revision"
+                title="Flag card (F)"
+              >
+                <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M5 3v18" />
+                  <path d="M5 4h11l-2.5 5L16 14H5" />
+                </svg>
+              </button>
+            </div>
+
+            <article class="quiz-question-card">
+              <div id="quiz-question-deck" class="quiz-question-deck"></div>
+              <div id="quiz-question-prompt" class="quiz-question-prompt anki-card-content"></div>
+            </article>
+
+            <div id="quiz-options" class="quiz-options" role="group" aria-label="Answer choices"></div>
+
+            <div id="quiz-feedback" class="quiz-feedback hidden" aria-live="polite">
+              <div id="quiz-feedback-status" class="quiz-feedback-status"></div>
+              <div id="quiz-feedback-answer" class="quiz-feedback-answer"></div>
+            </div>
+
+            <div class="quiz-next-bar">
+              <button id="btn-quiz-next" class="btn-show-answer hidden" type="button">
+                <span id="quiz-next-label">Next Question</span>
+                <kbd class="key-hint">Enter</kbd>
+              </button>
+            </div>
+          </section>
+
+          <!-- QUIZ RESULTS SUMMARY -->
+          <section id="quiz-results" class="quiz-results hidden" aria-label="Quiz Results">
+            <div class="quiz-results-hero">
+              <h2 class="complete-title">Quiz Complete</h2>
+              <p id="quiz-results-summary" class="complete-body"></p>
+              <div class="complete-metrics">
+                <div class="complete-stat">
+                  <span id="quiz-final-score" class="metric-value mono-num">0 / 0</span>
+                  <span class="metric-label">Score</span>
+                </div>
+                <div class="complete-stat">
+                  <span id="quiz-final-pct" class="metric-value mono-num">0%</span>
+                  <span class="metric-label">Accuracy</span>
+                </div>
+                <div class="complete-stat">
+                  <span id="quiz-final-time" class="metric-value mono-num">0s</span>
+                  <span class="metric-label">Time</span>
+                </div>
+              </div>
+              <div class="complete-actions">
+                <button id="btn-quiz-retry-missed" class="btn-primary hidden" type="button">Retry Missed</button>
+                <button id="btn-quiz-flag-missed" class="btn-secondary hidden" type="button">Flag All Missed</button>
+                <button id="btn-quiz-new" class="btn-secondary" type="button">New Quiz</button>
+              </div>
+            </div>
+
+            <div id="quiz-subject-scores-wrap" class="quiz-results-block hidden">
+              <h3 class="aside-heading">Score by Subject</h3>
+              <div id="quiz-subject-scores" class="breakdown-list"></div>
+            </div>
+
+            <div id="quiz-missed-wrap" class="quiz-results-block hidden">
+              <h3 class="aside-heading">Missed Questions</h3>
+              <div id="quiz-missed-list" class="quiz-missed-list"></div>
+            </div>
+          </section>
+        </div>
+      </main>
+
       <!-- STUDY VIEW -->
       <main id="view-study" class="view view-study hidden" aria-label="Study Session">
         <div class="study-progress-track" aria-hidden="true">
@@ -337,20 +558,36 @@
             </div>
           </div>
 
-          <button
-            id="btn-study-undo"
-            class="action-ghost"
-            type="button"
-            disabled
-            aria-label="Undo last rating"
-            title="Undo last rating (Z)"
-          >
-            <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M3 7v6h6" />
-              <path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13" />
-            </svg>
-            <span>Undo</span>
-          </button>
+          <div class="study-bar-right">
+            <button
+              id="btn-study-flag"
+              class="icon-btn flag-btn"
+              type="button"
+              aria-pressed="false"
+              aria-label="Flag card for revision"
+              title="Flag card (F)"
+            >
+              <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M5 3v18" />
+                <path d="M5 4h11l-2.5 5L16 14H5" />
+              </svg>
+            </button>
+
+            <button
+              id="btn-study-undo"
+              class="action-ghost"
+              type="button"
+              disabled
+              aria-label="Undo last rating"
+              title="Undo last rating (Z)"
+            >
+              <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M3 7v6h6" />
+                <path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13" />
+              </svg>
+              <span>Undo</span>
+            </button>
+          </div>
         </div>
 
         <!-- Centered Reading Sheet -->
@@ -504,6 +741,32 @@
               <button id="btn-gh-disconnect" class="btn-danger-ghost hidden" type="button">Disconnect</button>
             </div>
           </form>
+
+          <hr class="modal-divider" />
+
+          <!-- Mobile Data & Offline Android App -->
+          <section class="settings-section" aria-labelledby="settings-mobile-heading">
+            <h3 id="settings-mobile-heading" class="settings-heading">Mobile Data &amp; Offline App</h3>
+
+            <label class="field">
+              <span class="field-label">Sync Data Mode (This Device)</span>
+              <select id="select-sync-policy" class="field-input field-select">
+                <option value="auto">Smart — Low data on Cellular, Full sync on Wi-Fi</option>
+                <option value="wifi-only">Wi-Fi Only — 0 bytes on Cellular, auto-sync on Wi-Fi</option>
+                <option value="always-full">Always Full — Sync decks &amp; progress on any network</option>
+              </select>
+            </label>
+
+            <p id="settings-network-summary" class="field-help">
+              Smart mode syncs only compact progress updates on mobile data and waits for Wi-Fi before downloading or uploading large .apkg decks.
+            </p>
+
+            <div id="settings-install-row" class="form-actions">
+              <button id="btn-settings-install" class="btn-secondary" type="button">Install App on Phone</button>
+            </div>
+
+            <div id="install-guide-box" class="inline-feedback hidden" role="status"></div>
+          </section>
 
           <hr class="modal-divider" />
 
@@ -688,6 +951,51 @@
               <button id="btn-delete-deck" class="btn-danger-ghost" type="button">Remove</button>
             </div>
           </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- CARD SEARCH & BOOKMARK BROWSER MODAL -->
+    <div id="modal-search" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="search-modal-title">
+      <div class="modal-sheet modal-sheet-lg">
+        <div class="sheet-handle" aria-hidden="true"></div>
+        <div class="modal-header">
+          <h2 id="search-modal-title" class="modal-title">Search &amp; Flagged Cards</h2>
+          <button id="btn-close-search" class="icon-btn" type="button" aria-label="Close card search">
+            <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M18 6 6 18M6 6l12 12" />
+            </svg>
+          </button>
+        </div>
+
+        <div class="modal-body search-modal-body">
+          <div class="search-controls">
+            <input
+              id="input-card-search"
+              class="field-input"
+              type="search"
+              placeholder="Search words, Bangla text, GK facts, formulas, or deck..."
+              autocomplete="off"
+            />
+            <div class="search-filter-row">
+              <div class="segmented" role="group" aria-label="Card filter">
+                <button class="segmented-btn active" type="button" data-search-filter="all">All</button>
+                <button class="segmented-btn" type="button" data-search-filter="flagged">Flagged</button>
+                <button class="segmented-btn" type="button" data-search-filter="weak">Weak</button>
+              </div>
+              <select id="select-search-section" class="field-input field-select search-section-select" aria-label="Filter by section"></select>
+            </div>
+          </div>
+
+          <div class="search-summary-bar">
+            <span id="search-results-count" class="meta-line">0 cards</span>
+            <div class="search-summary-actions">
+              <button id="btn-search-study-filtered" class="btn-secondary hidden" type="button">Study These</button>
+              <button id="btn-search-quiz-filtered" class="btn-primary hidden" type="button">Quiz These</button>
+            </div>
+          </div>
+
+          <div id="search-results-list" class="search-results-list" role="list"></div>
         </div>
       </div>
     </div>
